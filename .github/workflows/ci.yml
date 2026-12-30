@@ -1,0 +1,125 @@
+name: CI — SXPC FastHddClone (Zh-Tw)
+
+on:
+  push:
+    branches: [ main, "m*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  linux-verify:
+    name: Linux 格式 / Clippy / 測試驗證
+    runs-on: ubuntu-latest
+    steps:
+      - name: 檢出程式碼
+        uses: actions/checkout@v4
+
+      - name: 安裝 Rust 工具鏈
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cargo 快取
+        uses: Swatinem/rust-cache@v2
+
+      - name: 檢查格式 (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: 靜態檢查 (clippy)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 執行單元與整合測試
+        run: cargo test --workspace
+
+  windows-msvc-build-and-test:
+    name: Windows MSVC 靜態建置 / 測試 / WinPE DLL 稽核
+    runs-on: windows-latest
+    steps:
+      - name: 檢出程式碼
+        uses: actions/checkout@v4
+
+      - name: 安裝 Rust MSVC 工具鏈
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cargo 快取
+        uses: Swatinem/rust-cache@v2
+
+      - name: 執行 Windows 原生測試套件
+        run: cargo test --workspace
+
+      - name: 編譯 Release 單檔執行檔 (+crt-static)
+        run: cargo build --release --workspace
+
+      - name: WinPE 零依賴 DLL 稽核 (禁止 VCRUNTIME140 / MSVCP140 / WebView2)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "dumpbin.exe" |
+                     Where-Object { $_.FullName -match "Hostx64\\x64" } |
+                     Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) {
+            throw "找不到 dumpbin.exe"
+          }
+          $forbidden = @("VCRUNTIME140", "MSVCP140", "WEBVIEW2LOADER", "UCRTBASE_DEBUG")
+          foreach ($exe in @("target\release\SXPC-FastHddClone.exe", "target\release\sxpc-clone-cli.exe")) {
+            Write-Host "=== 檢查 DLL 依賴: $exe ==="
+            $out = & $dumpbin /dependents $exe
+            $out | Write-Host
+            foreach ($bad in $forbidden) {
+              if ($out -match $bad) {
+                throw "發現不符合 WinPE 免安裝標準的執行期依賴: $bad in $exe"
+              }
+            }
+          }
+          Write-Host "WinPE 零依賴 DLL 稽核通過！"
+
+      - name: Windows CLI 實機煙霧測試 (繁體中文 / SIMD / 16MiB 對烤)
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $cli = "target\release\sxpc-clone-cli.exe"
+          & $cli version
+          & $cli bench-zero --size-mb 64
+
+          $src = Join-Path $env:RUNNER_TEMP "win_src.img"
+          $dst = Join-Path $env:RUNNER_TEMP "win_dst.img"
+          $bytes = New-Object byte[] (16MB)
+          $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+          $rng.GetBytes($bytes)
+          # 將中間 4MB 設為全零以驗證 SIMD 偵測
+          [Array]::Clear($bytes, 4MB, 4MB)
+          [System.IO.File]::WriteAllBytes($src, $bytes)
+
+          & $cli clone --source $src --target $dst --chunk-mb 4 --verify --yes
+          $h1 = (Get-FileHash $src -Algorithm SHA256).Hash
+          $h2 = (Get-FileHash $dst -Algorithm SHA256).Hash
+          if ($h1 -ne $h2) {
+            throw "Windows 對烤 SHA256 不一致: $h1 != $h2"
+          }
+          Write-Host "Windows 16MiB 對烤 SHA256 驗證一致: $h1"
+
+      - name: 打包與產生 SHA256SUMS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\release\SXPC-FastHddClone.exe" "dist\"
+          Copy-Item "target\release\sxpc-clone-cli.exe" "dist\"
+          Copy-Item "LICENSE" "dist\"
+          Copy-Item "NOTICE" "dist\"
+          $lines = Get-ChildItem "dist\*.exe" | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          $lines | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: 上傳 Windows Release 成品
+        uses: actions/upload-artifact@v4
+        with:
+          name: SXPC-FastHddClone-Windows-x64-M1
+          path: dist/
+          if-no-files-found: error

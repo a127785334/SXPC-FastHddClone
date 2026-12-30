@@ -1,0 +1,27 @@
+SXPC(三鈊電腦) FastHddClone (Zh-Tw)
+Copyright (C) 2026 SXPC 三鈊電腦
+
+本軟體依據 GNU General Public License 第 3 版或更新版本 (GPL-3.0-or-later) 授權發布。
+完整授權條款請見根目錄 LICENSE 檔案。
+
+【署名與來源保留聲明 (依 GPLv3 第 7 條 (b)、(c) 款要求)】
+1. 所有發布版本、修改衍生版本及對應之使用者介面與「關於」畫面，皆必須完整保留
+   原始著作權與開發者署名標示：「SXPC 三鈊電腦 / FastHddClone (Zh-Tw)」。
+2. 修改並對外散布本軟體之衍生版本時，必須明確標示其修改處及修改日期，且不得
+   誤導使用者認為衍生版本即為「SXPC 三鈊電腦」之原始未修改發行版本。
+3. 未經授權不得移除、隱藏或竄改程式內建之版本來源與開源授權聲明資訊。
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+In accordance with GPLv3 Section 7(b) and 7(c), appropriate legal notices and
+author attribution ("SXPC 三鈊電腦 / FastHddClone (Zh-Tw)") must be preserved
+in all distributions and modified versions, and modified versions must be marked
+in reasonable ways as different from the original version.

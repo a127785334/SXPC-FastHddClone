@@ -1,0 +1,23 @@
+# Rust 編譯產物
+/target
+**/*.rs.bk
+Cargo.lock
+
+# 測試用虛擬磁碟映像與暫存檔
+*.img
+*.raw
+*.vhd
+*.vhdx
+*.qcow2
+*.iso
+*.log
+*.tmp
+
+# 作業系統與編輯器
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

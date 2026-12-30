@@ -1,0 +1,20 @@
+[package]
+name = "sxpc-clone-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SXPC(三鈊電腦) FastHddClone (Zh-Tw) 命令列工具（支援 WinPE 自動化批次對烤與測試）"
+
+[[bin]]
+name = "sxpc-clone-cli"
+path = "src/main.rs"
+
+[dependencies]
+fast_hdd_clone_core = { path = "../core" }
+clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+crc32fast.workspace = true

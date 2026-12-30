@@ -1,0 +1,26 @@
+[package]
+name = "fast_hdd_clone_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SXPC(三鈊電腦) FastHddClone (Zh-Tw) 核心硬碟對烤與磁碟分析引擎"
+
+[dependencies]
+crc32fast.workspace = true
+xxhash-rust.workspace = true
+serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }

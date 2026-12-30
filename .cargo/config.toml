@@ -1,0 +1,7 @@
+# 靜態連結 CRT (+crt-static)，確保單檔 .exe 在精簡 WinPE 中不需 VCRUNTIME140.dll / MSVCP140.dll。
+# 重要相容性警告：請勿在此全域啟用 target-cpu=haswell 或 +avx2！
+# Intel 第 4 代 Pentium/Celeron (Haswell 但無 AVX2) 與第 2/3 代老主機板若編入全域 AVX2 指令，
+# 啟動時會直接觸發 STATUS_ILLEGAL_INSTRUCTION (0xC000001D) 當機。
+# 本專案改以基準 x86_64 (SSE2) 編譯，並於執行期動態偵測 AVX2 加速。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
