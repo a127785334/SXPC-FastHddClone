@@ -418,6 +418,10 @@ fn draw_partition_bar(hdc: HDC, bar: &RECT, dpi: u32, fonts: &FontSet, disk: &Di
         DeleteObject(hatch);
     }
 
+    if bar.right - bar.left <= 6 || bar.bottom - bar.top <= 4 {
+        return;
+    }
+
     let bar_w = (bar.right - bar.left - 2).max(1) as f64;
     let total = disk.size_bytes.max(1) as f64;
 
@@ -439,15 +443,19 @@ fn draw_partition_bar(hdc: HDC, bar: &RECT, dpi: u32, fonts: &FontSet, disk: &Di
     }
 
     let min_px = scale_px(26, dpi);
+    let inner_l = bar.left + 1;
+    let inner_r = bar.right - 1;
+    let max_x0 = (inner_r - 1).max(inner_l);
     for p in visible_parts {
-        let mut x0 = bar.left + 1 + ((p.start_bytes as f64 / total) * bar_w) as i32;
-        let mut x1 =
-            bar.left + 1 + (((p.start_bytes + p.size_bytes) as f64 / total) * bar_w) as i32;
+        let mut x0 = inner_l + ((p.start_bytes as f64 / total) * bar_w) as i32;
+        let mut x1 = inner_l
+            + (((p.start_bytes.saturating_add(p.size_bytes)) as f64 / total) * bar_w) as i32;
         if x1 - x0 < min_px {
-            x1 = (x0 + min_px).min(bar.right - 1);
+            x1 = (x0 + min_px).min(inner_r);
         }
-        x0 = x0.clamp(bar.left + 1, bar.right - 2);
-        x1 = x1.clamp(x0 + 1, bar.right - 1);
+        x0 = x0.clamp(inner_l, max_x0);
+        let min_x1 = (x0 + 1).min(inner_r);
+        x1 = x1.clamp(min_x1, inner_r);
 
         let color = match p.category {
             PartitionCategory::Efi => C_AMBER_WARN,

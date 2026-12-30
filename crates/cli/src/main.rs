@@ -546,8 +546,43 @@ fn run_bench_zero(size_mb: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn is_standalone_console() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::GetConsoleProcessList;
+        let mut pids = [0u32; 4];
+        GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn print_no_arg_guide() {
+    print_banner();
+    println!("這是命令列引擎工具 (CLI)。常用指令：");
+    println!("  sxpc-clone-cli version              顯示版本與 CPU 指令集狀態");
+    println!("  sxpc-clone-cli list                 列出本機實體磁碟與 4K 對齊狀態");
+    println!("  sxpc-clone-cli inspect <裝置路徑>   檢視 MBR / GPT 分割表細節");
+    println!("  sxpc-clone-cli clone --source ... --target ... [--verify]");
+    println!("  sxpc-clone-cli bench-zero           壓測 SIMD 全零偵測吞吐量");
+    println!();
+    println!("提示：若要使用圖形介面，請直接執行 SXPC-FastHddClone.exe");
+}
+
 fn main() -> ExitCode {
     init_console_utf8();
+    if std::env::args_os().len() <= 1 {
+        print_no_arg_guide();
+        if is_standalone_console() {
+            print!("\n按 Enter 鍵關閉視窗...");
+            let _ = io::stdout().flush();
+            let mut line = String::new();
+            let _ = io::stdin().read_line(&mut line);
+        }
+        return ExitCode::SUCCESS;
+    }
     let cli = Cli::parse();
     let res = match cli.command {
         Commands::Version => run_version(),

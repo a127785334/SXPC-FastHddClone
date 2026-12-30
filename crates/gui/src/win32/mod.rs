@@ -1,4 +1,12 @@
 //! 原生 Win32/GDI 主視窗、雙緩衝繪製、事件派送與對烤背景工作執行緒。
+//!
+//! 安全性與穩定性設計重點：
+//! - `PANEL_BRUSH` 獨立於 `APP_STATE` 之外，確保 `WM_CTLCOLORSTATIC` 永遠不借用 `APP_STATE`。
+//! - 所有 `APP_STATE` 借用一律使用 `try_borrow` / `try_borrow_mut`，並在呼叫任何可能觸發
+//!   同步訊息派送的 Win32 API（`MoveWindow`、`SendMessageW`、`EnableWindow`、`MessageBoxW`、
+//!   `InvalidateRect` 等）**之前**釋放借用，徹底杜絕 `RefCell` 重入閃退。
+//! - `wnd_proc` 全程以 `catch_unwind` 包覆，並安裝全域 panic hook 寫入 `%TEMP%\SXPC-FastHddClone-crash.log`
+//!   及顯示錯誤對話框（非 `--smoke-test` 模式），絕不靜默閃退。
 
 mod banner;
 mod controls;
@@ -20,16 +28,21 @@ use fast_hdd_clone_core::text_zhtw::{format_bytes_human, to_utf16_null};
 use fast_hdd_clone_core::{
     verify_brand_integrity, version_badge, APP_FULL_TITLE, COPYRIGHT, REPO_URL,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use theme::{
     disable_visual_theme, draw_line, fill_rect_color, get_window_dpi, scale_px, FontSet,
     C_BG_PANEL, C_BG_WINDOW, C_BORDER_SUBTLE, C_TEXT_PRIMARY,
 };
-use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkColor, SetTextColor, UpdateWindow,
@@ -42,17 +55,17 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, KillTimer,
-    LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetTimer, ShowWindow, TranslateMessage, BM_GETCHECK, BS_AUTOCHECKBOX,
-    BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
-    CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, IDYES, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetTimer, ShowWindow, TranslateMessage, BM_GETCHECK,
+    BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
+    CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, IDYES,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SW_SHOW, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-// 控制項 ID
+// 控制項 ID 與自訂訊息
 const ID_BTN_REFRESH: isize = 1001;
 const ID_BTN_START: isize = 1002;
 const ID_BTN_CANCEL: isize = 1003;
@@ -62,37 +75,27 @@ const ID_CB_TARGET: isize = 1011;
 const ID_CHK_BAD_SECTOR: isize = 1020;
 const ID_CHK_VERIFY: isize = 1021;
 const ID_CHK_CLEAN_ZERO: isize = 1022;
+
 const TIMER_POLL_PROGRESS: usize = 2001;
+const TIMER_SMOKE_EXIT: usize = 2002;
+const WM_APP_INITIAL_SCAN: u32 = 0x8001;
+const BM_SETCHECK: u32 = 0x00F1;
+const WM_SETFONT: u32 = 0x0030;
 
 const BANNER_H_BASE: i32 = 92;
 const TOOLBAR_H_BASE: i32 = 44;
 const BOTTOM_H_BASE: i32 = 188;
-
 const BST_CHECKED: usize = 1;
 
-struct SharedWorkerState {
-    progress: ProgressView,
-    finished_report: Option<CloneReport>,
-    finished_error: Option<String>,
-    running: bool,
-}
+static SMOKE_MODE: AtomicBool = AtomicBool::new(false);
+static PANIC_OCCURRED: AtomicBool = AtomicBool::new(false);
+static SMOKE_OK: AtomicBool = AtomicBool::new(false);
+static PAINT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SMOKE_TICKS: AtomicUsize = AtomicUsize::new(0);
 
-struct AppState {
+#[derive(Clone, Copy)]
+struct ChildHandles {
     hwnd: HWND,
-    dpi: u32,
-    fonts: FontSet,
-    panel_brush: HBRUSH,
-    is_winpe: bool,
-    is_admin: bool,
-    cpu_isa: CpuIsaInfo,
-    disks: Vec<DiskInfo>,
-    source_idx: Option<usize>,
-    target_idx: Option<usize>,
-    scroll_y: i32,
-    worker: Arc<Mutex<SharedWorkerState>>,
-    cancel_flag: Option<Arc<AtomicBool>>,
-    progress_view: ProgressView,
-    // 子控制項控制代碼
     btn_refresh: HWND,
     btn_start: HWND,
     btn_cancel: HWND,
@@ -104,12 +107,59 @@ struct AppState {
     chk_clean_zero: HWND,
 }
 
+struct SharedWorkerState {
+    progress: ProgressView,
+    finished_report: Option<CloneReport>,
+    finished_error: Option<String>,
+    running: bool,
+}
+
+struct AppState {
+    handles: ChildHandles,
+    dpi: u32,
+    fonts: FontSet,
+    is_winpe: bool,
+    is_admin: bool,
+    cpu_isa: CpuIsaInfo,
+    disks: Vec<DiskInfo>,
+    source_idx: Option<usize>,
+    target_idx: Option<usize>,
+    scroll_y: i32,
+    scan_completed: bool,
+    worker: Arc<Mutex<SharedWorkerState>>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    progress_view: ProgressView,
+}
+
+struct SmokeConfig {
+    enabled: bool,
+    log_path: PathBuf,
+}
+
 thread_local! {
+    /// 獨立儲存深色面板畫刷，`WM_CTLCOLORSTATIC` 永不借用 `APP_STATE`，避免重入 panic。
+    static PANEL_BRUSH: Cell<HBRUSH> = const { Cell::new(null_mut()) };
     static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+    static SMOKE_LOG_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+fn crash_log_path() -> PathBuf {
+    std::env::temp_dir().join("SXPC-FastHddClone-crash.log")
+}
+
+fn write_crash_log(detail: &str) {
+    let path = crash_log_path();
+    let content = format!("{} {}\n{}\n", APP_FULL_TITLE, version_badge(), detail);
+    let _ = fs::write(&path, content);
+}
+
+fn msg_box(hwnd: HWND, title: &str, body: &str, flags: u32) -> i32 {
+    let t = to_utf16_null(title);
+    let b = to_utf16_null(body);
+    unsafe { MessageBoxW(hwnd, b.as_ptr(), t.as_ptr(), flags) }
 }
 
 fn send_font(ctrl: HWND, font: windows_sys::Win32::Graphics::Gdi::HFONT) {
-    const WM_SETFONT: u32 = 0x0030;
     if !ctrl.is_null() {
         unsafe {
             SendMessageW(ctrl, WM_SETFONT, font as WPARAM, 1);
@@ -148,12 +198,6 @@ fn create_child(
     hwnd
 }
 
-fn msg_box(hwnd: HWND, title: &str, body: &str, flags: u32) -> i32 {
-    let t = to_utf16_null(title);
-    let b = to_utf16_null(body);
-    unsafe { MessageBoxW(hwnd, b.as_ptr(), t.as_ptr(), flags) }
-}
-
 fn calc_rects(client: &RECT, dpi: u32) -> (RECT, RECT, RECT, RECT) {
     let banner_h = scale_px(BANNER_H_BASE, dpi);
     let toolbar_h = scale_px(TOOLBAR_H_BASE, dpi);
@@ -187,80 +231,82 @@ fn calc_rects(client: &RECT, dpi: u32) -> (RECT, RECT, RECT, RECT) {
     (banner_r, toolbar_r, canvas_r, bottom_r)
 }
 
-fn layout_children(state: &AppState) {
+/// 僅使用 `Copy` 控制項控制代碼調整版面，不在呼叫 `MoveWindow` 時持有 `APP_STATE` 借用。
+fn layout_children(handles: ChildHandles, dpi: u32) {
     let mut client: RECT = unsafe { std::mem::zeroed() };
     unsafe {
-        GetClientRect(state.hwnd, &mut client);
+        GetClientRect(handles.hwnd, &mut client);
     }
-    let dpi = state.dpi;
     let (_banner_r, toolbar_r, _canvas_r, bottom_r) = calc_rects(&client, dpi);
     let pad = scale_px(16, dpi);
     let btn_h = scale_px(28, dpi);
     let btn_y = toolbar_r.top + (toolbar_r.bottom - toolbar_r.top - btn_h) / 2;
 
+    // 全部使用 bRepaint = 0，完成後統一 InvalidateRect，避免同步重繪觸發訊息重入
     unsafe {
         let mut x = pad;
-        MoveWindow(state.btn_refresh, x, btn_y, scale_px(124, dpi), btn_h, 1);
+        MoveWindow(handles.btn_refresh, x, btn_y, scale_px(124, dpi), btn_h, 0);
         x += scale_px(134, dpi);
-        MoveWindow(state.btn_start, x, btn_y, scale_px(148, dpi), btn_h, 1);
+        MoveWindow(handles.btn_start, x, btn_y, scale_px(148, dpi), btn_h, 0);
         x += scale_px(158, dpi);
-        MoveWindow(state.btn_cancel, x, btn_y, scale_px(96, dpi), btn_h, 1);
+        MoveWindow(handles.btn_cancel, x, btn_y, scale_px(96, dpi), btn_h, 0);
 
         let about_w = scale_px(156, dpi);
         MoveWindow(
-            state.btn_about,
+            handles.btn_about,
             client.right - pad - about_w,
             btn_y,
             about_w,
             btn_h,
-            1,
+            0,
         );
 
         let cb_x = pad + scale_px(136, dpi);
         let cb_w = (client.right - pad - cb_x).max(scale_px(200, dpi));
         MoveWindow(
-            state.cb_source,
+            handles.cb_source,
             cb_x,
             bottom_r.top + scale_px(10, dpi),
             cb_w,
             scale_px(260, dpi),
-            1,
+            0,
         );
         MoveWindow(
-            state.cb_target,
+            handles.cb_target,
             cb_x,
             bottom_r.top + scale_px(42, dpi),
             cb_w,
             scale_px(260, dpi),
-            1,
+            0,
         );
 
         let chk_y = bottom_r.top + scale_px(76, dpi);
         let chk_h = scale_px(24, dpi);
         MoveWindow(
-            state.chk_bad_sector,
+            handles.chk_bad_sector,
             pad,
             chk_y,
             scale_px(178, dpi),
             chk_h,
-            1,
+            0,
         );
         MoveWindow(
-            state.chk_verify,
+            handles.chk_verify,
             pad + scale_px(186, dpi),
             chk_y,
             scale_px(240, dpi),
             chk_h,
-            1,
+            0,
         );
         MoveWindow(
-            state.chk_clean_zero,
+            handles.chk_clean_zero,
             pad + scale_px(434, dpi),
             chk_y,
             scale_px(290, dpi),
             chk_h,
-            1,
+            0,
         );
+        InvalidateRect(handles.hwnd, null(), 0);
     }
 }
 
@@ -277,87 +323,122 @@ fn format_disk_combo_label(d: &DiskInfo) -> String {
     )
 }
 
-fn refresh_disks(state: &mut AppState) {
-    state.disks = enumerate_physical_disks();
-    state.scroll_y = 0;
-
-    unsafe {
-        SendMessageW(state.cb_source, CB_RESETCONTENT, 0, 0);
-        SendMessageW(state.cb_target, CB_RESETCONTENT, 0, 0);
-        for d in &state.disks {
-            let label = to_utf16_null(&format_disk_combo_label(d));
-            SendMessageW(state.cb_source, CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
-            SendMessageW(state.cb_target, CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
-        }
-    }
-
-    if !state.disks.is_empty() {
-        state.source_idx = Some(0);
-        state.target_idx = if state.disks.len() > 1 { Some(1) } else { None };
-        unsafe {
-            SendMessageW(state.cb_source, CB_SETCURSEL, 0, 0);
-            if let Some(ti) = state.target_idx {
-                SendMessageW(state.cb_target, CB_SETCURSEL, ti, 0);
-            }
-        }
-        state.progress_view.status_message = format!(
-            "已掃描到 {} 顆實體硬碟，請核對來源與目標後再執行 1:1 極速對烤。",
-            state.disks.len()
-        );
-    } else {
-        state.source_idx = None;
-        state.target_idx = None;
-        state.progress_view.status_message = if state.is_admin {
-            "目前未偵測到實體硬碟。".to_string()
-        } else {
-            "目前未以系統管理員身分執行，請右鍵「以系統管理員身分執行」以存取實體磁碟。".to_string()
-        };
-    }
-
-    state.progress_view.is_error = false;
-    state.progress_view.is_done = false;
-    unsafe {
-        InvalidateRect(state.hwnd, null(), 0);
-    }
-}
-
-fn set_controls_enabled(state: &AppState, running: bool) {
+fn set_controls_enabled(handles: ChildHandles, running: bool) {
     let idle = if running { 0 } else { 1 };
     let busy = if running { 1 } else { 0 };
     unsafe {
-        EnableWindow(state.btn_refresh, idle);
-        EnableWindow(state.btn_start, idle);
-        EnableWindow(state.cb_source, idle);
-        EnableWindow(state.cb_target, idle);
-        EnableWindow(state.chk_bad_sector, idle);
-        EnableWindow(state.chk_verify, idle);
-        EnableWindow(state.chk_clean_zero, idle);
-        EnableWindow(state.btn_cancel, busy);
+        EnableWindow(handles.btn_refresh, idle);
+        EnableWindow(handles.btn_start, idle);
+        EnableWindow(handles.cb_source, idle);
+        EnableWindow(handles.cb_target, idle);
+        EnableWindow(handles.chk_bad_sector, idle);
+        EnableWindow(handles.chk_verify, idle);
+        EnableWindow(handles.chk_clean_zero, idle);
+        EnableWindow(handles.btn_cancel, busy);
     }
 }
 
-fn start_clone(state: &mut AppState) {
-    let (Some(si), Some(ti)) = (state.source_idx, state.target_idx) else {
+/// 掃描實體磁碟並更新 UI 狀態；所有 `SendMessageW` / `InvalidateRect` 都在釋放 `APP_STATE` 借用後執行。
+fn refresh_disks_unborrowed() {
+    let disks = enumerate_physical_disks();
+    let labels: Vec<Vec<u16>> = disks
+        .iter()
+        .map(|d| to_utf16_null(&format_disk_combo_label(d)))
+        .collect();
+
+    let mut handles_opt: Option<ChildHandles> = None;
+    let mut source_idx: Option<usize> = None;
+    let mut target_idx: Option<usize> = None;
+
+    APP_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(state) = guard.as_mut() {
+                handles_opt = Some(state.handles);
+                state.scroll_y = 0;
+                state.scan_completed = true;
+                if !disks.is_empty() {
+                    source_idx = Some(0);
+                    target_idx = if disks.len() > 1 { Some(1) } else { None };
+                    state.progress_view.status_message = format!(
+                        "已掃描到 {} 顆實體硬碟，請核對來源與目標後再執行 1:1 極速對烤。",
+                        disks.len()
+                    );
+                } else {
+                    state.progress_view.status_message = if state.is_admin {
+                        "目前未偵測到實體硬碟。".to_string()
+                    } else {
+                        "目前未以系統管理員身分執行，請右鍵「以系統管理員身分執行」以存取實體磁碟。"
+                            .to_string()
+                    };
+                }
+                state.source_idx = source_idx;
+                state.target_idx = target_idx;
+                state.disks = disks;
+                state.progress_view.is_error = false;
+                state.progress_view.is_done = false;
+            }
+        }
+    });
+
+    if let Some(handles) = handles_opt {
+        unsafe {
+            SendMessageW(handles.cb_source, CB_RESETCONTENT, 0, 0);
+            SendMessageW(handles.cb_target, CB_RESETCONTENT, 0, 0);
+            for label in &labels {
+                SendMessageW(handles.cb_source, CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+                SendMessageW(handles.cb_target, CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+            }
+            if let Some(si) = source_idx {
+                SendMessageW(handles.cb_source, CB_SETCURSEL, si, 0);
+            }
+            if let Some(ti) = target_idx {
+                SendMessageW(handles.cb_target, CB_SETCURSEL, ti, 0);
+            }
+            InvalidateRect(handles.hwnd, null(), 0);
+        }
+    }
+}
+
+fn start_clone_unborrowed() {
+    // 第一階段：短暫借用擷取必要資料，隨後立刻釋放借用再顯示 MessageBoxW
+    let snap = APP_STATE.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return None;
+        };
+        let state = guard.as_ref()?;
+        Some((
+            state.handles,
+            state.is_winpe,
+            state.source_idx,
+            state.target_idx,
+            state.source_idx.and_then(|i| state.disks.get(i).cloned()),
+            state.target_idx.and_then(|i| state.disks.get(i).cloned()),
+            Arc::clone(&state.worker),
+        ))
+    });
+
+    let Some((handles, is_winpe, si_opt, ti_opt, src_opt, dst_opt, worker_state)) = snap else {
+        return;
+    };
+
+    if si_opt.is_none() || ti_opt.is_none() {
         msg_box(
-            state.hwnd,
+            handles.hwnd,
             APP_FULL_TITLE,
             "請先選擇來源硬碟與目標硬碟。",
             MB_OK | MB_ICONWARNING,
         );
         return;
-    };
-    let Some(src_info) = state.disks.get(si).cloned() else {
-        return;
-    };
-    let Some(dst_info) = state.disks.get(ti).cloned() else {
+    }
+    let (Some(src_info), Some(dst_info)) = (src_opt, dst_opt) else {
         return;
     };
 
-    let safety = match validate_clone_safety(&src_info, &dst_info, state.is_winpe, false) {
+    let safety = match validate_clone_safety(&src_info, &dst_info, is_winpe, false) {
         Ok(s) => s,
         Err(e) => {
             msg_box(
-                state.hwnd,
+                handles.hwnd,
                 "安全防護攔截",
                 &e.to_string(),
                 MB_OK | MB_ICONERROR,
@@ -367,11 +448,11 @@ fn start_clone(state: &mut AppState) {
     };
 
     let skip_bad =
-        unsafe { SendMessageW(state.chk_bad_sector, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
+        unsafe { SendMessageW(handles.chk_bad_sector, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
     let verify =
-        unsafe { SendMessageW(state.chk_verify, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
+        unsafe { SendMessageW(handles.chk_verify, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
     let clean_zero =
-        unsafe { SendMessageW(state.chk_clean_zero, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
+        unsafe { SendMessageW(handles.chk_clean_zero, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
 
     let mut confirm = format!(
         "即將執行「1:1 極速逐扇區對烤」，請最後一次核對磁碟資訊：\n\n\
@@ -396,7 +477,7 @@ fn start_clone(state: &mut AppState) {
     confirm.push_str("\n確定要開始對烤嗎？");
 
     let answer = msg_box(
-        state.hwnd,
+        handles.hwnd,
         "SXPC 三鈊電腦 — 危險操作確認",
         &confirm,
         MB_YESNO | MB_ICONWARNING,
@@ -418,8 +499,7 @@ fn start_clone(state: &mut AppState) {
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
-    state.cancel_flag = Some(Arc::clone(&cancel));
-    state.progress_view = ProgressView {
+    let init_progress = ProgressView {
         active: true,
         percent: 0.0,
         processed: 0,
@@ -429,21 +509,29 @@ fn start_clone(state: &mut AppState) {
         ..ProgressView::default()
     };
 
+    APP_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(state) = guard.as_mut() {
+                state.cancel_flag = Some(Arc::clone(&cancel));
+                state.progress_view = init_progress.clone();
+            }
+        }
+    });
+
     {
-        let mut ws = state.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ws = worker_state.lock().unwrap_or_else(|e| e.into_inner());
         ws.running = true;
         ws.finished_report = None;
         ws.finished_error = None;
-        ws.progress = state.progress_view.clone();
+        ws.progress = init_progress;
     }
 
-    set_controls_enabled(state, true);
+    set_controls_enabled(handles, true);
     unsafe {
-        SetTimer(state.hwnd, TIMER_POLL_PROGRESS, 100, None);
-        InvalidateRect(state.hwnd, null(), 0);
+        SetTimer(handles.hwnd, TIMER_POLL_PROGRESS, 100, None);
+        InvalidateRect(handles.hwnd, null(), 0);
     }
 
-    let worker_state = Arc::clone(&state.worker);
     let src_path = src_info.device_path.clone();
     let dst_path = dst_info.device_path.clone();
     let dst_num = dst_info.index;
@@ -493,7 +581,22 @@ fn start_clone(state: &mut AppState) {
     });
 }
 
-fn show_about_dialog(state: &AppState) {
+fn show_about_dialog_unborrowed() {
+    let snap = APP_STATE.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return None;
+        };
+        let state = guard.as_ref()?;
+        Some((
+            state.handles.hwnd,
+            state.is_winpe,
+            state.cpu_isa.display_label.clone(),
+        ))
+    });
+    let Some((hwnd, is_winpe, isa_label)) = snap else {
+        return;
+    };
+
     let integrity = if verify_brand_integrity() {
         "通過 ✓"
     } else {
@@ -517,99 +620,160 @@ fn show_about_dialog(state: &AppState) {
          M4：Windows VSS 熱克隆、離線無損 4K 對齊平移",
         APP_FULL_TITLE,
         version_badge(),
-        if state.is_winpe {
+        if is_winpe {
             "WinPE 救援模式"
         } else {
             "Windows 桌面模式"
         },
-        state.cpu_isa.display_label,
+        isa_label,
         integrity,
         COPYRIGHT,
         REPO_URL
     );
     msg_box(
-        state.hwnd,
+        hwnd,
         "關於 SXPC 三鈊電腦 FastHddClone",
         &text,
         MB_OK | MB_ICONINFORMATION,
     );
 }
 
-fn paint_window(state: &AppState) {
+fn paint_window(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
-    let hdc = unsafe { BeginPaint(state.hwnd, &mut ps) };
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
     let mut client: RECT = unsafe { std::mem::zeroed() };
     unsafe {
-        GetClientRect(state.hwnd, &mut client);
+        GetClientRect(hwnd, &mut client);
     }
     let w = (client.right - client.left).max(1);
     let h = (client.bottom - client.top).max(1);
 
+    let drew = APP_STATE.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(state) = guard.as_ref() else {
+            return false;
+        };
+
+        unsafe {
+            let mem_dc = CreateCompatibleDC(hdc);
+            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+            if mem_dc.is_null() || mem_bmp.is_null() {
+                if !mem_bmp.is_null() {
+                    DeleteObject(mem_bmp);
+                }
+                if !mem_dc.is_null() {
+                    DeleteDC(mem_dc);
+                }
+                fill_rect_color(hdc, &client, C_BG_WINDOW);
+                return false;
+            }
+            let old_bmp = SelectObject(mem_dc, mem_bmp);
+            let (banner_r, toolbar_r, canvas_r, bottom_r) = calc_rects(&client, state.dpi);
+
+            fill_rect_color(mem_dc, &client, C_BG_WINDOW);
+            draw_hero_banner(
+                mem_dc,
+                banner_r.right,
+                banner_r.bottom,
+                state.dpi,
+                &state.fonts,
+                state.is_winpe,
+                &state.cpu_isa,
+            );
+            fill_rect_color(mem_dc, &toolbar_r, C_BG_PANEL);
+            draw_line(
+                mem_dc,
+                toolbar_r.left,
+                toolbar_r.bottom - 1,
+                toolbar_r.right,
+                toolbar_r.bottom - 1,
+                C_BORDER_SUBTLE,
+                1,
+            );
+            draw_disk_canvas(
+                mem_dc,
+                &canvas_r,
+                state.dpi,
+                &state.fonts,
+                &state.disks,
+                state.source_idx,
+                state.target_idx,
+                state.scroll_y,
+            );
+            draw_bottom_panel(
+                mem_dc,
+                &bottom_r,
+                state.dpi,
+                &state.fonts,
+                &state.progress_view,
+            );
+
+            BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(mem_bmp);
+            DeleteDC(mem_dc);
+        }
+        true
+    });
+
+    if drew {
+        PAINT_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
     unsafe {
-        let mem_dc = CreateCompatibleDC(hdc);
-        let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-        let old_bmp = SelectObject(mem_dc, mem_bmp);
-
-        let (banner_r, toolbar_r, canvas_r, bottom_r) = calc_rects(&client, state.dpi);
-
-        fill_rect_color(mem_dc, &client, C_BG_WINDOW);
-        draw_hero_banner(
-            mem_dc,
-            banner_r.right,
-            banner_r.bottom,
-            state.dpi,
-            &state.fonts,
-            state.is_winpe,
-            &state.cpu_isa,
-        );
-        fill_rect_color(mem_dc, &toolbar_r, C_BG_PANEL);
-        draw_line(
-            mem_dc,
-            toolbar_r.left,
-            toolbar_r.bottom - 1,
-            toolbar_r.right,
-            toolbar_r.bottom - 1,
-            C_BORDER_SUBTLE,
-            1,
-        );
-        draw_disk_canvas(
-            mem_dc,
-            &canvas_r,
-            state.dpi,
-            &state.fonts,
-            &state.disks,
-            state.source_idx,
-            state.target_idx,
-            state.scroll_y,
-        );
-        draw_bottom_panel(
-            mem_dc,
-            &bottom_r,
-            state.dpi,
-            &state.fonts,
-            &state.progress_view,
-        );
-
-        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
-        DeleteObject(mem_bmp);
-        DeleteDC(mem_dc);
-        EndPaint(state.hwnd, &ps);
+        EndPaint(hwnd, &ps);
     }
 }
 
-unsafe extern "system" fn wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+fn handle_smoke_timer(hwnd: HWND) {
+    let ticks = SMOKE_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let (scan_completed, disks_found) = APP_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| (s.scan_completed, s.disks.len())))
+            .unwrap_or((false, 0))
+    });
+    let paints = PAINT_COUNT.load(Ordering::Relaxed);
+
+    // 若尚未完成初次繪製與磁碟掃描，最多延長等待約 6 秒（5 ticks）
+    if (!scan_completed || paints == 0) && ticks < 5 {
+        return;
+    }
+
+    unsafe {
+        KillTimer(hwnd, TIMER_SMOKE_EXIT);
+    }
+    let brand_ok = verify_brand_integrity();
+    let panicked = PANIC_OCCURRED.load(Ordering::Relaxed);
+    let ok = paints >= 1 && scan_completed && brand_ok && !panicked;
+    SMOKE_OK.store(ok, Ordering::Relaxed);
+
+    let report = format!(
+        "window_created=true\npaint_count={}\ndisks_found={}\nscan_completed={}\nbrand_integrity={}\npanicked={}\n",
+        paints, disks_found, scan_completed, brand_ok, panicked
+    );
+    SMOKE_LOG_PATH.with(|cell| {
+        if let Ok(g) = cell.try_borrow() {
+            if let Some(ref p) = *g {
+                let _ = fs::write(p, &report);
+            }
+        }
+    });
+
+    unsafe {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+}
+
+unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
             let hinst = GetModuleHandleW(null());
             let dpi = get_window_dpi(hwnd);
             let fonts = FontSet::new(dpi);
             let panel_brush = CreateSolidBrush(C_BG_PANEL);
+            PANEL_BRUSH.with(|b| b.set(panel_brush));
 
             let btn_refresh = create_child(
                 hwnd,
@@ -677,12 +841,7 @@ unsafe extern "system" fn wnd_proc(
                 ID_CHK_BAD_SECTOR,
                 fonts.small,
             );
-            SendMessageW(
-                chk_bad_sector,
-                0x00F1, /* BM_SETCHECK */
-                BST_CHECKED,
-                0,
-            );
+            SendMessageW(chk_bad_sector, BM_SETCHECK, BST_CHECKED, 0);
             let chk_verify = create_child(
                 hwnd,
                 hinst,
@@ -705,26 +864,8 @@ unsafe extern "system" fn wnd_proc(
             disable_visual_theme(chk_verify);
             disable_visual_theme(chk_clean_zero);
 
-            let mut state = AppState {
+            let handles = ChildHandles {
                 hwnd,
-                dpi,
-                fonts,
-                panel_brush,
-                is_winpe: is_winpe_environment(),
-                is_admin: is_running_as_admin(),
-                cpu_isa: detect_cpu_isa(),
-                disks: Vec::new(),
-                source_idx: None,
-                target_idx: None,
-                scroll_y: 0,
-                worker: Arc::new(Mutex::new(SharedWorkerState {
-                    progress: ProgressView::default(),
-                    finished_report: None,
-                    finished_error: None,
-                    running: false,
-                })),
-                cancel_flag: None,
-                progress_view: ProgressView::default(),
                 btn_refresh,
                 btn_start,
                 btn_cancel,
@@ -736,159 +877,240 @@ unsafe extern "system" fn wnd_proc(
                 chk_clean_zero,
             };
 
-            layout_children(&state);
-            refresh_disks(&mut state);
+            let state = AppState {
+                handles,
+                dpi,
+                fonts,
+                is_winpe: is_winpe_environment(),
+                is_admin: is_running_as_admin(),
+                cpu_isa: detect_cpu_isa(),
+                disks: Vec::new(),
+                source_idx: None,
+                target_idx: None,
+                scroll_y: 0,
+                scan_completed: false,
+                worker: Arc::new(Mutex::new(SharedWorkerState {
+                    progress: ProgressView::default(),
+                    finished_report: None,
+                    finished_error: None,
+                    running: false,
+                })),
+                cancel_flag: None,
+                progress_view: ProgressView {
+                    status_message: "正在掃描實體硬碟…".to_string(),
+                    ..ProgressView::default()
+                },
+            };
+
             APP_STATE.with(|cell| {
                 *cell.borrow_mut() = Some(state);
             });
+
+            // 釋放 APP_STATE 借用後再調整子控制項位置與排程首次磁碟掃描
+            layout_children(handles, dpi);
+            PostMessageW(hwnd, WM_APP_INITIAL_SCAN, 0, 0);
+            if SMOKE_MODE.load(Ordering::Relaxed) {
+                SetTimer(hwnd, TIMER_SMOKE_EXIT, 1200, None);
+            }
+            0
+        }
+        WM_APP_INITIAL_SCAN => {
+            refresh_disks_unborrowed();
             0
         }
         WM_ERASEBKGND => 1,
         WM_CTLCOLORSTATIC => {
+            // 絕不存取 APP_STATE，徹底防止 MoveWindow / EnableWindow 重入 panic
             let hdc = wparam as HDC;
             SetTextColor(hdc, C_TEXT_PRIMARY);
             SetBkColor(hdc, C_BG_PANEL);
-            APP_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|s| s.panel_brush as LRESULT)
-                    .unwrap_or(0)
-            })
+            PANEL_BRUSH.with(|b| b.get() as LRESULT)
         }
         WM_SIZE => {
-            APP_STATE.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    layout_children(state);
-                    InvalidateRect(hwnd, null(), 0);
-                }
+            let layout_snap = APP_STATE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| (s.handles, s.dpi)))
             });
+            if let Some((handles, dpi)) = layout_snap {
+                layout_children(handles, dpi);
+            }
             0
         }
         WM_PAINT => {
-            APP_STATE.with(|cell| {
-                if let Some(state) = cell.borrow().as_ref() {
-                    paint_window(state);
-                }
-            });
+            paint_window(hwnd);
             0
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) as i16) as i32;
-            APP_STATE.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    let mut client: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut client);
-                    let (_b, _t, canvas_r, _bt) = calc_rects(&client, state.dpi);
-                    let view_h = (canvas_r.bottom - canvas_r.top).max(1);
-                    let max_scroll =
-                        (total_content_height(state.disks.len(), state.dpi) - view_h).max(0);
-                    state.scroll_y = (state.scroll_y - (delta / 3)).clamp(0, max_scroll);
-                    InvalidateRect(hwnd, &canvas_r, 0);
-                }
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut client);
+            let inv_rect = APP_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let state = guard.as_mut()?;
+                let (_b, _t, canvas_r, _bt) = calc_rects(&client, state.dpi);
+                let view_h = (canvas_r.bottom - canvas_r.top).max(1);
+                let max_scroll =
+                    (total_content_height(state.disks.len(), state.dpi) - view_h).max(0);
+                state.scroll_y = (state.scroll_y - (delta / 3)).clamp(0, max_scroll);
+                Some(canvas_r)
             });
+            if let Some(canvas_r) = inv_rect {
+                InvalidateRect(hwnd, &canvas_r, 0);
+            }
             0
         }
         WM_LBUTTONDOWN => {
             let px = (lparam & 0xFFFF) as i16 as i32;
             let py = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            APP_STATE.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    let running = state.worker.lock().map(|w| w.running).unwrap_or(false);
-                    if running {
-                        return;
-                    }
-                    let mut client: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut client);
-                    let (_b, _t, canvas_r, _bt) = calc_rects(&client, state.dpi);
-                    if let Some(idx) = hit_test_disk_card(
-                        &canvas_r,
-                        state.dpi,
-                        state.scroll_y,
-                        state.disks.len(),
-                        px,
-                        py,
-                    ) {
-                        state.source_idx = Some(idx);
-                        SendMessageW(state.cb_source, CB_SETCURSEL, idx, 0);
-                        InvalidateRect(hwnd, &canvas_r, 0);
-                    }
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut client);
+
+            let action = APP_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let state = guard.as_mut()?;
+                let running = state.worker.lock().map(|w| w.running).unwrap_or(false);
+                if running {
+                    return None;
                 }
+                let (_b, _t, canvas_r, _bt) = calc_rects(&client, state.dpi);
+                let idx = hit_test_disk_card(
+                    &canvas_r,
+                    state.dpi,
+                    state.scroll_y,
+                    state.disks.len(),
+                    px,
+                    py,
+                )?;
+                state.source_idx = Some(idx);
+                Some((state.handles.cb_source, idx, canvas_r))
             });
+
+            if let Some((cb_source, idx, canvas_r)) = action {
+                SendMessageW(cb_source, CB_SETCURSEL, idx, 0);
+                InvalidateRect(hwnd, &canvas_r, 0);
+            }
             0
         }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as isize;
             let code = ((wparam >> 16) & 0xFFFF) as u32;
-            APP_STATE.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    match (id, code) {
-                        (ID_BTN_REFRESH, _) => refresh_disks(state),
-                        (ID_BTN_START, _) => start_clone(state),
-                        (ID_BTN_CANCEL, _) => {
-                            if let Some(flag) = &state.cancel_flag {
-                                flag.store(true, Ordering::Relaxed);
-                                state.progress_view.status_message =
-                                    "正在安全中止並刷新緩衝區…".to_string();
-                                InvalidateRect(hwnd, null(), 0);
-                            }
-                        }
-                        (ID_BTN_ABOUT, _) => show_about_dialog(state),
-                        (ID_CB_SOURCE, c) if c == CBN_SELCHANGE => {
-                            let sel = SendMessageW(state.cb_source, CB_GETCURSEL, 0, 0);
-                            state.source_idx = (sel >= 0).then_some(sel as usize);
-                            InvalidateRect(hwnd, null(), 0);
-                        }
-                        (ID_CB_TARGET, c) if c == CBN_SELCHANGE => {
-                            let sel = SendMessageW(state.cb_target, CB_GETCURSEL, 0, 0);
-                            state.target_idx = (sel >= 0).then_some(sel as usize);
-                            InvalidateRect(hwnd, null(), 0);
-                        }
-                        _ => {}
+            match (id, code) {
+                (ID_BTN_REFRESH, _) => refresh_disks_unborrowed(),
+                (ID_BTN_START, _) => start_clone_unborrowed(),
+                (ID_BTN_CANCEL, _) => {
+                    let cancel_snap = APP_STATE.with(|cell| {
+                        let Ok(mut guard) = cell.try_borrow_mut() else {
+                            return None;
+                        };
+                        let state = guard.as_mut()?;
+                        let flag = state.cancel_flag.as_ref().map(Arc::clone)?;
+                        state.progress_view.status_message =
+                            "正在安全中止並刷新緩衝區…".to_string();
+                        Some(flag)
+                    });
+                    if let Some(flag) = cancel_snap {
+                        flag.store(true, Ordering::Relaxed);
+                        InvalidateRect(hwnd, null(), 0);
                     }
                 }
-            });
+                (ID_BTN_ABOUT, _) => show_about_dialog_unborrowed(),
+                (ID_CB_SOURCE, c) if c == CBN_SELCHANGE => {
+                    let cb = APP_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| s.handles.cb_source))
+                    });
+                    if let Some(cb_source) = cb {
+                        let sel = SendMessageW(cb_source, CB_GETCURSEL, 0, 0);
+                        APP_STATE.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut() {
+                                if let Some(state) = guard.as_mut() {
+                                    state.source_idx = (sel >= 0).then_some(sel as usize);
+                                }
+                            }
+                        });
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+                (ID_CB_TARGET, c) if c == CBN_SELCHANGE => {
+                    let cb = APP_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| s.handles.cb_target))
+                    });
+                    if let Some(cb_target) = cb {
+                        let sel = SendMessageW(cb_target, CB_GETCURSEL, 0, 0);
+                        APP_STATE.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut() {
+                                if let Some(state) = guard.as_mut() {
+                                    state.target_idx = (sel >= 0).then_some(sel as usize);
+                                }
+                            }
+                        });
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_TIMER if wparam == TIMER_SMOKE_EXIT => {
+            handle_smoke_timer(hwnd);
             0
         }
         WM_TIMER if wparam == TIMER_POLL_PROGRESS => {
             let mut done_report: Option<CloneReport> = None;
             let mut done_err: Option<String> = None;
+            let mut finished_handles: Option<ChildHandles> = None;
+
             APP_STATE.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    if let Ok(mut ws) = state.worker.lock() {
-                        state.progress_view = ws.progress.clone();
-                        if !ws.running {
-                            done_report = ws.finished_report.take();
-                            done_err = ws.finished_error.take();
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        if let Ok(mut ws) = state.worker.lock() {
+                            state.progress_view = ws.progress.clone();
+                            if !ws.running {
+                                done_report = ws.finished_report.take();
+                                done_err = ws.finished_error.take();
+                            }
+                        }
+                        if done_report.is_some() || done_err.is_some() {
+                            finished_handles = Some(state.handles);
+                            state.cancel_flag = None;
+                            if let Some(ref r) = done_report {
+                                state.progress_view.active = false;
+                                state.progress_view.is_done = true;
+                                state.progress_view.percent = 100.0;
+                                state.progress_view.avg_mbps = r.avg_speed_mbps;
+                                state.progress_view.bad_sectors = r.bad_sectors.len();
+                                state.progress_view.phase_label = "對烤完成".to_string();
+                                state.progress_view.status_message = format!(
+                                    "對烤成功！耗時 {:.1} 秒 · 平均 {:.1} MB/s · 壞軌 {} 個 · xxHash3=0x{:016X}",
+                                    r.elapsed_secs,
+                                    r.avg_speed_mbps,
+                                    r.bad_sectors.len(),
+                                    r.source_xxh3
+                                );
+                            } else if let Some(ref err) = done_err {
+                                state.progress_view.active = false;
+                                state.progress_view.is_error = true;
+                                state.progress_view.phase_label = "發生錯誤 / 已中止".to_string();
+                                state.progress_view.status_message = err.clone();
+                            }
                         }
                     }
-                    if done_report.is_some() || done_err.is_some() {
-                        KillTimer(hwnd, TIMER_POLL_PROGRESS);
-                        set_controls_enabled(state, false);
-                        state.cancel_flag = None;
-                        if let Some(ref r) = done_report {
-                            state.progress_view.active = false;
-                            state.progress_view.is_done = true;
-                            state.progress_view.percent = 100.0;
-                            state.progress_view.avg_mbps = r.avg_speed_mbps;
-                            state.progress_view.bad_sectors = r.bad_sectors.len();
-                            state.progress_view.phase_label = "對烤完成".to_string();
-                            state.progress_view.status_message = format!(
-                                "對烤成功！耗時 {:.1} 秒 · 平均 {:.1} MB/s · 壞軌 {} 個 · xxHash3=0x{:016X}",
-                                r.elapsed_secs,
-                                r.avg_speed_mbps,
-                                r.bad_sectors.len(),
-                                r.source_xxh3
-                            );
-                        } else if let Some(ref err) = done_err {
-                            state.progress_view.active = false;
-                            state.progress_view.is_error = true;
-                            state.progress_view.phase_label = "發生錯誤 / 已中止".to_string();
-                            state.progress_view.status_message = err.clone();
-                        }
-                    }
-                    InvalidateRect(hwnd, null(), 0);
                 }
             });
+
+            if let Some(handles) = finished_handles {
+                KillTimer(hwnd, TIMER_POLL_PROGRESS);
+                set_controls_enabled(handles, false);
+            }
+            InvalidateRect(hwnd, null(), 0);
 
             if let Some(r) = done_report {
                 let msg = format!(
@@ -916,11 +1138,7 @@ unsafe extern "system" fn wnd_proc(
                     &msg,
                     MB_OK | MB_ICONINFORMATION,
                 );
-                APP_STATE.with(|cell| {
-                    if let Some(state) = cell.borrow_mut().as_mut() {
-                        refresh_disks(state);
-                    }
-                });
+                refresh_disks_unborrowed();
             } else if let Some(err) = done_err {
                 msg_box(
                     hwnd,
@@ -933,9 +1151,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CLOSE => {
             let is_running = APP_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .and_then(|s| s.worker.lock().ok().map(|w| w.running))
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref()
+                            .and_then(|s| s.worker.lock().ok().map(|w| w.running))
+                    })
                     .unwrap_or(false)
             });
             if is_running {
@@ -948,22 +1169,25 @@ unsafe extern "system" fn wnd_proc(
                 if ans != IDYES {
                     return 0;
                 }
-                APP_STATE.with(|cell| {
-                    if let Some(state) = cell.borrow().as_ref() {
-                        if let Some(flag) = &state.cancel_flag {
-                            flag.store(true, Ordering::Relaxed);
-                        }
-                    }
+                let flag = APP_STATE.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|s| s.cancel_flag.clone()))
                 });
+                if let Some(flag) = flag {
+                    flag.store(true, Ordering::Relaxed);
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
+            let brush = PANEL_BRUSH.with(|b| b.replace(null_mut()));
+            if !brush.is_null() {
+                DeleteObject(brush);
+            }
             APP_STATE.with(|cell| {
-                if let Some(state) = cell.borrow_mut().take() {
-                    if !state.panel_brush.is_null() {
-                        DeleteObject(state.panel_brush);
-                    }
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    let _ = guard.take();
                 }
             });
             PostQuitMessage(0);
@@ -973,9 +1197,79 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match catch_unwind(AssertUnwindSafe(|| {
+        wnd_proc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(res) => res,
+        Err(payload) => {
+            PANIC_OCCURRED.store(true, Ordering::Relaxed);
+            let msg_text = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                .unwrap_or("未知內部錯誤");
+            write_crash_log(&format!(
+                "wnd_proc 捕獲未預期異常 (msg=0x{:X}): {}",
+                msg, msg_text
+            ));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+fn parse_smoke_config() -> SmokeConfig {
+    let mut enabled = false;
+    let mut log_path = std::env::temp_dir().join("SXPC-FastHddClone-smoke.log");
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--smoke-test" {
+            enabled = true;
+        } else if arg == "--smoke-log" {
+            if let Some(p) = args.next() {
+                log_path = PathBuf::from(p);
+            }
+        }
+    }
+    SmokeConfig { enabled, log_path }
+}
+
 /// 啟動原生 Win32/GDI 主視窗訊息迴圈。
 pub fn run_app() {
-    let _ = COLORREF::default();
+    let smoke = parse_smoke_config();
+    SMOKE_MODE.store(smoke.enabled, Ordering::Relaxed);
+    SMOKE_LOG_PATH.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = smoke.enabled.then_some(smoke.log_path.clone());
+        }
+    });
+
+    // 全域 Panic Hook：絕不讓視窗程式靜默閃退
+    std::panic::set_hook(Box::new(|info| {
+        PANIC_OCCURRED.store(true, Ordering::Relaxed);
+        let detail = format!("Panic: {}", info);
+        write_crash_log(&detail);
+        if !SMOKE_MODE.load(Ordering::Relaxed) {
+            let log_p = crash_log_path();
+            let user_msg = format!(
+                "程式發生未預期錯誤並已記錄日誌，請將以下訊息回報至 GitHub：\n\n{}\n\n日誌路徑：{}",
+                detail,
+                log_p.display()
+            );
+            msg_box(
+                null_mut(),
+                "SXPC 三鈊電腦 — 啟動/執行錯誤",
+                &user_msg,
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }));
+
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -1001,7 +1295,15 @@ pub fn run_app() {
             lpszClassName: class_name.as_ptr(),
             hIconSm: hicon,
         };
-        RegisterClassExW(&wc);
+        if RegisterClassExW(&wc) == 0 {
+            let code = GetLastError();
+            let err = format!("RegisterClassExW 失敗，Windows 錯誤碼：{}", code);
+            write_crash_log(&err);
+            if !smoke.enabled {
+                msg_box(null_mut(), APP_FULL_TITLE, &err, MB_OK | MB_ICONERROR);
+            }
+            std::process::exit(1);
+        }
 
         let title = to_utf16_null(&format!("{}  {}", APP_FULL_TITLE, version_badge()));
         let hwnd = CreateWindowExW(
@@ -1019,8 +1321,15 @@ pub fn run_app() {
             null(),
         );
         if hwnd.is_null() {
-            return;
+            let code = GetLastError();
+            let err = format!("CreateWindowExW 失敗，Windows 錯誤碼：{}", code);
+            write_crash_log(&err);
+            if !smoke.enabled {
+                msg_box(null_mut(), APP_FULL_TITLE, &err, MB_OK | MB_ICONERROR);
+            }
+            std::process::exit(1);
         }
+
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 
@@ -1029,5 +1338,11 @@ pub fn run_app() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+
+    if PANIC_OCCURRED.load(Ordering::Relaxed)
+        || (smoke.enabled && !SMOKE_OK.load(Ordering::Relaxed))
+    {
+        std::process::exit(1);
     }
 }

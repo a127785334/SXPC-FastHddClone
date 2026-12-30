@@ -77,6 +77,51 @@ jobs:
           }
           Write-Host "WinPE 零依賴 DLL 稽核通過！"
 
+      - name: Windows GUI 實機啟動煙霧測試 & UTF-16LE 資源稽核
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $gui = (Resolve-Path "target\release\SXPC-FastHddClone.exe").Path
+
+          # 驗證 MSVC rc.exe 有完整保留 UTF-16LE「三鈊電腦」(含 U+920A)
+          $rawBytes = [System.IO.File]::ReadAllBytes($gui)
+          $hits = ([regex]::Matches([System.Text.Encoding]::Unicode.GetString($rawBytes), "三鈊電腦")).Count
+          if ($hits -eq 0 -and $rawBytes.Length -gt 1) {
+            $hits = ([regex]::Matches([System.Text.Encoding]::Unicode.GetString($rawBytes, 1, $rawBytes.Length - 1), "三鈊電腦")).Count
+          }
+          Write-Host "Release EXE 內 UTF-16LE「三鈊電腦」數量: $hits"
+          if ($hits -lt 1) {
+            throw "SXPC-FastHddClone.exe 資源缺少 UTF-16LE「三鈊電腦」"
+          }
+
+          $crashLog = Join-Path $env:TEMP "SXPC-FastHddClone-crash.log"
+          if (Test-Path $crashLog) { Remove-Item $crashLog -Force }
+          $smokeLog = Join-Path $env:RUNNER_TEMP "gui_smoke.log"
+          if (Test-Path $smokeLog) { Remove-Item $smokeLog -Force }
+
+          $proc = Start-Process -FilePath $gui -ArgumentList "--smoke-test", "--smoke-log", "`"$smokeLog`"" -PassThru
+          if (-not $proc.WaitForExit(15000)) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            throw "SXPC-FastHddClone.exe --smoke-test 逾時 (15 秒)"
+          }
+          if (Test-Path $crashLog) {
+            Get-Content $crashLog -Encoding utf8 | Write-Host
+            throw "偵測到崩潰紀錄檔 SXPC-FastHddClone-crash.log！"
+          }
+          if ($proc.ExitCode -ne 0) {
+            throw "SXPC-FastHddClone.exe --smoke-test 退出碼異常: $($proc.ExitCode)"
+          }
+          if (-not (Test-Path $smokeLog)) {
+            throw "缺少 gui_smoke.log，視窗可能未完成初始化"
+          }
+          $logText = Get-Content $smokeLog -Raw -Encoding utf8
+          Write-Host "=== GUI 實機啟動驗證結果 ==="
+          Write-Host $logText
+          if ($logText -notmatch "window_created=true" -or $logText -notmatch "scan_completed=true" -or $logText -notmatch "brand_integrity=true" -or $logText -match "paint_count=0\b" -or $logText -notmatch "paint_count=[1-9]\d*") {
+            throw "GUI 煙霧測試欄位未達標！"
+          }
+          Write-Host "Windows GUI 實機啟動、重繪、磁碟掃描與品牌完整性驗證全數通過！"
+
       - name: Windows CLI 實機煙霧測試 (繁體中文 / SIMD / 16MiB 對烤)
         shell: pwsh
         run: |

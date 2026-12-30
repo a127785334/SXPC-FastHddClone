@@ -88,7 +88,9 @@ END
     let mut f = File::create(&rc_path).expect("建立 app.rc 失敗");
     f.write_all(rc.as_bytes()).expect("寫入 app.rc 失敗");
 
-    let _ = embed_resource::compile(&rc_path, embed_resource::NONE);
+    embed_resource::compile(&rc_path, embed_resource::NONE)
+        .manifest_required()
+        .expect("編譯 Windows .rc / manifest 資源失敗");
 }
 
 /// 程式化繪製 16x16 / 32x32 / 48x48 硬碟主題圖示（金屬外殼 + 青藍磁碟盤 + 金色 SXPC 強調條）。
