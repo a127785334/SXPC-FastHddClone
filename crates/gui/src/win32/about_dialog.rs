@@ -528,7 +528,7 @@ unsafe extern "system" fn about_wnd_proc(
                             "M1：1:1 極速對烤 / 壞軌補零 / MBR·GPT 4K 檢測",
                             "M2：初始化 / 4K 建區 / FAT32(>32GB)·NTFS·exFAT / MBR↔GPT 無損轉換",
                             "M3：智慧小烤大 (WinRE 後移擴容) / 大烤小縮容 / Disk GUID 防衝突 & 引導修復",
-                            "預告 M4：Windows VSS 熱克隆 · 離線無損 4K 對齊平移",
+                            "M4/M5：Windows VSS 不重開機熱克隆 / 斷電日誌無損 4K 平移 / WinPE 打包",
                         ];
                         for line in lines {
                             draw_text_ex(

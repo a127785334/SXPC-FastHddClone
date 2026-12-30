@@ -166,7 +166,38 @@ jobs:
           & $cli inspect $m3_dst
           Write-Host "Windows M3 空間分析與智慧克隆 (小烤大) 煙霧測試通過！"
 
-      - name: 打包與產生 SHA256SUMS
+          # M4 Windows 實機測試：MBR LBA 63 未對齊映像 -> align-4k 無損平移與驗證
+          $m4 = Join-Path $env:RUNNER_TEMP "win_m4_lba63.img"
+          $jrn = Join-Path $env:RUNNER_TEMP "win_m4.journal.json"
+          $m4buf = New-Object byte[] (16MB)
+          $m4buf[440] = 0xAA; $m4buf[441] = 0xBB; $m4buf[442] = 0xCC; $m4buf[443] = 0xDD
+          $m4buf[446] = 0x80; $m4buf[450] = 0x07
+          [BitConverter]::GetBytes([uint32]63).CopyTo($m4buf, 454)
+          [BitConverter]::GetBytes([uint32]16384).CopyTo($m4buf, 458)
+          $m4buf[510] = 0x55; $m4buf[511] = 0xAA
+          [System.IO.File]::WriteAllBytes($m4, $m4buf)
+          & $cli align-4k --target $m4 --dry-run
+          & $cli align-4k --target $m4 --journal $jrn --yes
+          & $cli inspect $m4
+          Write-Host "Windows M4 離線無損 4K 平移與 WAL 日誌煙霧測試通過！"
+
+      - name: M5 WinPE PowerShell 腳本語法檢查
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "winpe\Build-SXPC-WinPE.ps1").Path,
+            [ref]$null,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | Format-Table -AutoSize
+            throw "Build-SXPC-WinPE.ps1 語法檢查失敗！"
+          }
+          & ".\winpe\Build-SXPC-WinPE.ps1" -VerifyOnly
+          Write-Host "WinPE PowerShell 打包腳本語法檢查通過！"
+
+      - name: 打包與產生 SHA256SUMS (v1.0.0)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -174,6 +205,10 @@ jobs:
           Copy-Item "target\release\sxpc-clone-cli.exe" "dist\"
           Copy-Item "LICENSE" "dist\"
           Copy-Item "NOTICE" "dist\"
+          Copy-Item "README.md" "dist\"
+          Copy-Item "CHANGELOG.md" "dist\"
+          Copy-Item -Recurse "winpe" "dist\winpe"
+          Copy-Item -Recurse "docs" "dist\docs"
           $lines = Get-ChildItem "dist\*.exe" | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
@@ -184,6 +219,6 @@ jobs:
       - name: 上傳 Windows Release 成品
         uses: actions/upload-artifact@v4
         with:
-          name: SXPC-FastHddClone-Windows-x64-M3
+          name: SXPC-FastHddClone-Windows-x64-v1.0.0
           path: dist/
           if-no-files-found: error

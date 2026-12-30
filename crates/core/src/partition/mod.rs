@@ -1,5 +1,6 @@
 //! MBR / GPT 分割表解析與 4K 對齊分析。
 
+pub mod align_shift;
 pub mod alignment;
 pub mod convert;
 pub mod gpt;

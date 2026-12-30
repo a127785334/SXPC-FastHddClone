@@ -24,12 +24,16 @@ use fast_hdd_clone_core::disk::windows_disk::{
     enumerate_physical_disks, is_running_as_admin, is_winpe_environment, WindowsRawDisk,
 };
 use fast_hdd_clone_core::disk::{BlockDevice, DiskInfo};
+use fast_hdd_clone_core::engine::vss_hot_clone::VssHotSourceDevice;
 use fast_hdd_clone_core::engine::windows_boot::{
     extend_ntfs_volume_windows, repair_cloned_disk_boot_windows,
 };
 use fast_hdd_clone_core::engine::{
     clone_1to1, execute_smart_clone, plan_smart_clone, validate_clone_safety, BadSectorPolicy,
     CloneOptions, CloneReport, SmartCloneMode, SmartCloneOptions, SmartCloneReport,
+};
+use fast_hdd_clone_core::partition::align_shift::{
+    execute_align_shift, plan_align_shift, AlignShiftOptions, AlignShiftReport,
 };
 use fast_hdd_clone_core::simd::{detect_cpu_isa, CpuIsaInfo};
 use fast_hdd_clone_core::text_zhtw::{format_bytes_human, to_utf16_null};
@@ -84,12 +88,14 @@ const ID_BTN_INIT: isize = 1005;
 const ID_BTN_CONVERT: isize = 1006;
 const ID_BTN_FORMAT: isize = 1007;
 const ID_BTN_REPAIR_BOOT: isize = 1008;
+const ID_BTN_ALIGN_4K: isize = 1009;
 const ID_CB_SOURCE: isize = 1010;
 const ID_CB_TARGET: isize = 1011;
 const ID_CB_MODE: isize = 1012;
 const ID_CHK_BAD_SECTOR: isize = 1020;
 const ID_CHK_VERIFY: isize = 1021;
 const ID_CHK_CLEAN_ZERO: isize = 1022;
+const ID_CHK_VSS_HOT: isize = 1023;
 
 const TIMER_POLL_PROGRESS: usize = 2001;
 const TIMER_SMOKE_EXIT: usize = 2002;
@@ -118,6 +124,7 @@ struct ChildHandles {
     btn_convert: HWND,
     btn_format: HWND,
     btn_repair_boot: HWND,
+    btn_align_4k: HWND,
     btn_about: HWND,
     cb_source: HWND,
     cb_target: HWND,
@@ -125,11 +132,13 @@ struct ChildHandles {
     chk_bad_sector: HWND,
     chk_verify: HWND,
     chk_clean_zero: HWND,
+    chk_vss_hot: HWND,
 }
 
 enum FinishedJob {
-    Clone1to1(CloneReport),
+    Clone1to1(CloneReport, Vec<String>),
     SmartClone(SmartCloneReport, Vec<String>),
+    Align4k(AlignShiftReport),
 }
 
 struct SharedWorkerState {
@@ -271,30 +280,32 @@ fn layout_children(handles: ChildHandles, dpi: u32) {
     unsafe {
         let mut x = pad;
         let gap = scale_px(6, dpi);
-        MoveWindow(handles.btn_refresh, x, btn_y, scale_px(102, dpi), btn_h, 0);
-        x += scale_px(102, dpi) + gap;
-        MoveWindow(handles.btn_start, x, btn_y, scale_px(120, dpi), btn_h, 0);
-        x += scale_px(120, dpi) + gap;
-        MoveWindow(handles.btn_cancel, x, btn_y, scale_px(70, dpi), btn_h, 0);
-        x += scale_px(70, dpi) + scale_px(12, dpi);
-
-        // M2 / M3 磁碟整備工具按鈕群
-        MoveWindow(handles.btn_init, x, btn_y, scale_px(112, dpi), btn_h, 0);
-        x += scale_px(112, dpi) + gap;
-        MoveWindow(handles.btn_convert, x, btn_y, scale_px(134, dpi), btn_h, 0);
-        x += scale_px(134, dpi) + gap;
-        MoveWindow(handles.btn_format, x, btn_y, scale_px(96, dpi), btn_h, 0);
+        MoveWindow(handles.btn_refresh, x, btn_y, scale_px(96, dpi), btn_h, 0);
         x += scale_px(96, dpi) + gap;
+        MoveWindow(handles.btn_start, x, btn_y, scale_px(114, dpi), btn_h, 0);
+        x += scale_px(114, dpi) + gap;
+        MoveWindow(handles.btn_cancel, x, btn_y, scale_px(68, dpi), btn_h, 0);
+        x += scale_px(68, dpi) + scale_px(10, dpi);
+
+        // M2 / M3 / M4 磁碟整備工具按鈕群
+        MoveWindow(handles.btn_init, x, btn_y, scale_px(108, dpi), btn_h, 0);
+        x += scale_px(108, dpi) + gap;
+        MoveWindow(handles.btn_convert, x, btn_y, scale_px(128, dpi), btn_h, 0);
+        x += scale_px(128, dpi) + gap;
+        MoveWindow(handles.btn_format, x, btn_y, scale_px(90, dpi), btn_h, 0);
+        x += scale_px(90, dpi) + gap;
         MoveWindow(
             handles.btn_repair_boot,
             x,
             btn_y,
-            scale_px(108, dpi),
+            scale_px(100, dpi),
             btn_h,
             0,
         );
+        x += scale_px(100, dpi) + gap;
+        MoveWindow(handles.btn_align_4k, x, btn_y, scale_px(102, dpi), btn_h, 0);
 
-        let about_w = scale_px(152, dpi);
+        let about_w = scale_px(148, dpi);
         MoveWindow(
             handles.btn_about,
             client.right - pad - about_w,
@@ -337,23 +348,31 @@ fn layout_children(handles: ChildHandles, dpi: u32) {
             handles.chk_bad_sector,
             pad,
             chk_y,
-            scale_px(178, dpi),
+            scale_px(164, dpi),
             chk_h,
             0,
         );
         MoveWindow(
             handles.chk_verify,
-            pad + scale_px(186, dpi),
+            pad + scale_px(172, dpi),
             chk_y,
-            scale_px(260, dpi),
+            scale_px(244, dpi),
             chk_h,
             0,
         );
         MoveWindow(
             handles.chk_clean_zero,
-            pad + scale_px(454, dpi),
+            pad + scale_px(424, dpi),
             chk_y,
-            scale_px(300, dpi),
+            scale_px(282, dpi),
+            chk_h,
+            0,
+        );
+        MoveWindow(
+            handles.chk_vss_hot,
+            pad + scale_px(714, dpi),
+            chk_y,
+            scale_px(252, dpi),
             chk_h,
             0,
         );
@@ -374,9 +393,10 @@ fn format_disk_combo_label(d: &DiskInfo) -> String {
     )
 }
 
-fn set_controls_enabled(handles: ChildHandles, running: bool) {
+fn set_controls_enabled(handles: ChildHandles, running: bool, is_winpe: bool) {
     let idle = if running { 0 } else { 1 };
     let busy = if running { 1 } else { 0 };
+    let vss_idle = if running || is_winpe { 0 } else { 1 };
     unsafe {
         EnableWindow(handles.btn_refresh, idle);
         EnableWindow(handles.btn_start, idle);
@@ -384,12 +404,14 @@ fn set_controls_enabled(handles: ChildHandles, running: bool) {
         EnableWindow(handles.btn_convert, idle);
         EnableWindow(handles.btn_format, idle);
         EnableWindow(handles.btn_repair_boot, idle);
+        EnableWindow(handles.btn_align_4k, idle);
         EnableWindow(handles.cb_source, idle);
         EnableWindow(handles.cb_target, idle);
         EnableWindow(handles.cb_mode, idle);
         EnableWindow(handles.chk_bad_sector, idle);
         EnableWindow(handles.chk_verify, idle);
         EnableWindow(handles.chk_clean_zero, idle);
+        EnableWindow(handles.chk_vss_hot, vss_idle);
         EnableWindow(handles.btn_cancel, busy);
     }
 }
@@ -517,6 +539,8 @@ fn start_clone_unborrowed() {
         unsafe { SendMessageW(handles.chk_verify, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
     let clean_zero =
         unsafe { SendMessageW(handles.chk_clean_zero, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
+    let use_vss = !is_winpe
+        && unsafe { SendMessageW(handles.chk_vss_hot, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
 
     let bad_policy = if skip_bad {
         BadSectorPolicy::SkipAndZero { max_retries: 2 }
@@ -619,6 +643,10 @@ fn start_clone_unborrowed() {
         )
     };
 
+    if use_vss {
+        confirm.push_str("\n\n【VSS 不重開機熱克隆】\n• 將對來源磁碟上的線上 NTFS 磁碟區建立凍結卷影快照，完成後自動釋放與清除快照。");
+    }
+
     if !safety.warnings.is_empty() {
         confirm.push_str("\n\n【安全注意事項】\n");
         for w in &safety.warnings {
@@ -644,7 +672,11 @@ fn start_clone_unborrowed() {
         processed: 0,
         total: src_info.size_bytes,
         phase_label: "初始化".to_string(),
-        status_message: "正在鎖定目標磁碟區並準備 Direct Raw I/O 管線…".to_string(),
+        status_message: if use_vss {
+            "正在建立 Windows VSS 凍結快照並鎖定目標磁碟區…".to_string()
+        } else {
+            "正在鎖定目標磁碟區並準備 Direct Raw I/O 管線…".to_string()
+        },
         ..ProgressView::default()
     };
 
@@ -665,13 +697,14 @@ fn start_clone_unborrowed() {
         ws.progress = init_progress;
     }
 
-    set_controls_enabled(handles, true);
+    set_controls_enabled(handles, true, is_winpe);
     unsafe {
         SetTimer(handles.hwnd, TIMER_POLL_PROGRESS, 100, None);
         InvalidateRect(handles.hwnd, null(), 0);
     }
 
     let src_path = src_info.device_path.clone();
+    let src_num = src_info.index;
     let dst_path = dst_info.device_path.clone();
     let dst_num = dst_info.index;
     let dst_lss = dst_info.logical_sector_size.max(512) as u64;
@@ -679,8 +712,20 @@ fn start_clone_unborrowed() {
 
     thread::spawn(move || {
         let result = (|| -> Result<FinishedJob, String> {
-            let src_dev: Arc<dyn BlockDevice> =
-                Arc::new(WindowsRawDisk::open_readonly(&src_path).map_err(|e| e.to_string())?);
+            let mut vss_notes: Vec<String> = Vec::new();
+            let src_dev: Arc<dyn BlockDevice> = if use_vss {
+                let vss = VssHotSourceDevice::open_for_disk(&src_path, src_num)
+                    .map_err(|e| e.to_string())?;
+                let sum = vss.summary();
+                vss_notes.push(format!(
+                    "已建立 {} 個 VSS 凍結快照（結束時自動移除）",
+                    sum.snapshots.len()
+                ));
+                vss_notes.extend(sum.skipped_notes.clone());
+                Arc::new(vss)
+            } else {
+                Arc::new(WindowsRawDisk::open_readonly(&src_path).map_err(|e| e.to_string())?)
+            };
             let dst_dev: Arc<dyn BlockDevice> = Arc::new(
                 WindowsRawDisk::open_readwrite_locked(&dst_path, Some(dst_num))
                     .map_err(|e| e.to_string())?,
@@ -726,7 +771,7 @@ fn start_clone_unborrowed() {
 
                 // 釋放獨佔鎖定後嘗試對擴展之 NTFS 分割區呼叫 Windows 原生 FSCTL_EXTEND_VOLUME
                 drop(dst_dev);
-                let mut notes = Vec::new();
+                let mut notes = vss_notes;
                 for &(p_start, p_size) in &report.expanded_ntfs_partitions {
                     let new_secs = (p_size / dst_lss).saturating_sub(1);
                     match extend_ntfs_volume_windows(dst_num, p_start, new_secs) {
@@ -770,8 +815,196 @@ fn start_clone_unborrowed() {
                     }
                 })
                 .map_err(|e| e.to_string())?;
-                Ok(FinishedJob::Clone1to1(report))
+                Ok(FinishedJob::Clone1to1(report, vss_notes))
             }
+        })();
+
+        if let Ok(mut ws) = worker_state.lock() {
+            ws.running = false;
+            match result {
+                Ok(job) => ws.finished_job = Some(job),
+                Err(msg) => ws.finished_error = Some(msg),
+            }
+        }
+    });
+}
+
+fn start_align_4k_workflow(hwnd: HWND, disk: &DiskInfo, is_winpe: bool) {
+    if !is_winpe && disk.is_system_disk {
+        msg_box(
+            hwnd,
+            "安全防護攔截",
+            "桌面模式禁止直接對運作中之 Windows 系統碟執行離線 4K 對齊平移，請改由 WinPE 開機救援碟或對非系統磁碟操作。",
+            MB_OK | MB_ICONERROR,
+        );
+        return;
+    }
+
+    let opts = AlignShiftOptions {
+        partition_index: None,
+        prefer_1mib: false,
+        block_size: 4 * 1024 * 1024,
+        journal_path: Some(
+            std::env::temp_dir().join(format!("sxpc-align-disk{}.journal.json", disk.index)),
+        ),
+    };
+
+    let ro = match WindowsRawDisk::open_readonly(&disk.device_path) {
+        Ok(d) => d,
+        Err(e) => {
+            msg_box(hwnd, "開啟磁碟失敗", &e.to_string(), MB_OK | MB_ICONERROR);
+            return;
+        }
+    };
+    let plan = match plan_align_shift(&ro, &opts) {
+        Ok(p) => p,
+        Err(e) => {
+            msg_box(
+                hwnd,
+                "4K 對齊平移規劃失敗",
+                &e.to_string(),
+                MB_OK | MB_ICONERROR,
+            );
+            return;
+        }
+    };
+    drop(ro);
+
+    if !plan.eligible {
+        msg_box(
+            hwnd,
+            "4K 對齊平移安全攔截",
+            &plan.blocking_reasons.join("\n\n"),
+            MB_OK | MB_ICONERROR,
+        );
+        return;
+    }
+    if plan.already_aligned {
+        msg_box(
+            hwnd,
+            "無需平移",
+            &format!(
+                "磁碟 #{} 的主要分割區皆已完成 4K 對齊（無未對齊項目）。",
+                disk.index
+            ),
+            MB_OK | MB_ICONINFORMATION,
+        );
+        return;
+    }
+
+    let journal_disp = opts
+        .journal_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let mut confirm = format!(
+        "即將對磁碟 #{}（{}）執行「離線無損 4K 對齊平移」：\n\n\
+         目標分割區：#{} {}（{}）\n\
+         起始偏移：{} B → {} B（{}，共 {} 區塊）\n\
+         斷電保護 WAL 日誌：{}\n\n\
+         ※ 支援中止後使用 CLI `resume-align-4k` 續傳；請勿拔除線材或關閉電源！",
+        disk.index,
+        disk.model,
+        plan.partition.index,
+        plan.partition.name,
+        plan.fs_kind.label_zh(),
+        plan.old_start_bytes,
+        plan.new_start_bytes,
+        plan.direction.label_zh(),
+        plan.total_blocks,
+        journal_disp
+    );
+    for w in &plan.warnings {
+        confirm.push_str(&format!("\n• {}", w));
+    }
+    confirm.push_str("\n\n確定開始平移嗎？");
+    if msg_box(
+        hwnd,
+        "SXPC 三鈊電腦 — 離線無損 4K 平移確認",
+        &confirm,
+        MB_YESNO | MB_ICONWARNING,
+    ) != IDYES
+    {
+        return;
+    }
+
+    let snap = APP_STATE.with(|c| {
+        c.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| (s.handles, Arc::clone(&s.worker))))
+    });
+    let Some((handles, worker_state)) = snap else {
+        return;
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let init_progress = ProgressView {
+        active: true,
+        percent: 0.0,
+        processed: 0,
+        total: plan.size_bytes,
+        phase_label: "4K 平移".to_string(),
+        status_message: "正在建立 WAL 斷電保護日誌與分割表備份…".to_string(),
+        ..ProgressView::default()
+    };
+
+    APP_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(state) = guard.as_mut() {
+                state.cancel_flag = Some(Arc::clone(&cancel));
+                state.progress_view = init_progress.clone();
+            }
+        }
+    });
+    {
+        let mut ws = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+        ws.running = true;
+        ws.finished_job = None;
+        ws.finished_error = None;
+        ws.progress = init_progress;
+    }
+
+    set_controls_enabled(handles, true, is_winpe);
+    unsafe {
+        SetTimer(handles.hwnd, TIMER_POLL_PROGRESS, 100, None);
+        InvalidateRect(handles.hwnd, null(), 0);
+    }
+
+    let dst_path = disk.device_path.clone();
+    let dst_num = disk.index;
+    thread::spawn(move || {
+        let result = (|| -> Result<FinishedJob, String> {
+            let dev = WindowsRawDisk::open_readwrite_locked(&dst_path, Some(dst_num))
+                .map_err(|e| e.to_string())?;
+            let rep = execute_align_shift(&dev, &opts, cancel, |p| {
+                let pct = if p.total_bytes > 0 {
+                    (p.bytes_moved as f64 / p.total_bytes as f64) * 100.0
+                } else {
+                    100.0
+                };
+                if let Ok(mut ws) = worker_state.lock() {
+                    ws.progress = ProgressView {
+                        active: true,
+                        percent: pct,
+                        processed: p.bytes_moved,
+                        total: p.total_bytes,
+                        cur_mbps: p.speed_mbps,
+                        avg_mbps: p.speed_mbps,
+                        eta_seconds: None,
+                        bad_sectors: 0,
+                        phase_label: "4K 平移".to_string(),
+                        status_message: format!(
+                            "WAL 安全搬移區塊 {}/{}（請勿斷電）",
+                            p.completed_blocks, p.total_blocks
+                        ),
+                        is_error: false,
+                        is_done: false,
+                    };
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            dev.refresh_partition_table();
+            Ok(FinishedJob::Align4k(rep))
         })();
 
         if let Ok(mut ws) = worker_state.lock() {
@@ -833,6 +1066,10 @@ fn run_m2_action(kind: isize) {
         ID_BTN_INIT => run_init_disk_workflow(hwnd, &disk, is_winpe),
         ID_BTN_CONVERT => run_convert_mbr_gpt_workflow(hwnd, &disk, is_winpe),
         ID_BTN_FORMAT => run_create_or_format_workflow(hwnd, dpi, &disk, is_winpe),
+        ID_BTN_ALIGN_4K => {
+            start_align_4k_workflow(hwnd, &disk, is_winpe);
+            false
+        }
         ID_BTN_REPAIR_BOOT => {
             if !is_winpe && disk.is_system_disk {
                 msg_box(
@@ -1088,6 +1325,15 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 ID_BTN_REPAIR_BOOT,
                 fonts.small_bold,
             );
+            let btn_align_4k = create_child(
+                hwnd,
+                hinst,
+                "BUTTON",
+                "4K 對齊平移",
+                BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                ID_BTN_ALIGN_4K,
+                fonts.small_bold,
+            );
             let btn_about = create_child(
                 hwnd,
                 hinst,
@@ -1163,9 +1409,23 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 ID_CHK_CLEAN_ZERO,
                 fonts.small,
             );
+            let chk_vss_hot = create_child(
+                hwnd,
+                hinst,
+                "BUTTON",
+                "VSS 不重開機熱克隆 (系統碟)",
+                BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+                ID_CHK_VSS_HOT,
+                fonts.small,
+            );
+            let is_winpe = is_winpe_environment();
+            if is_winpe {
+                EnableWindow(chk_vss_hot, 0);
+            }
             disable_visual_theme(chk_bad_sector);
             disable_visual_theme(chk_verify);
             disable_visual_theme(chk_clean_zero);
+            disable_visual_theme(chk_vss_hot);
 
             let handles = ChildHandles {
                 hwnd,
@@ -1176,6 +1436,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 btn_convert,
                 btn_format,
                 btn_repair_boot,
+                btn_align_4k,
                 btn_about,
                 cb_source,
                 cb_target,
@@ -1183,13 +1444,14 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 chk_bad_sector,
                 chk_verify,
                 chk_clean_zero,
+                chk_vss_hot,
             };
 
             let state = AppState {
                 handles,
                 dpi,
                 fonts,
-                is_winpe: is_winpe_environment(),
+                is_winpe,
                 is_admin: is_running_as_admin(),
                 cpu_isa: detect_cpu_isa(),
                 disks: Vec::new(),
@@ -1329,7 +1591,8 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 (ID_BTN_INIT, _)
                 | (ID_BTN_CONVERT, _)
                 | (ID_BTN_FORMAT, _)
-                | (ID_BTN_REPAIR_BOOT, _) => {
+                | (ID_BTN_REPAIR_BOOT, _)
+                | (ID_BTN_ALIGN_4K, _) => {
                     run_m2_action(id);
                 }
                 (ID_BTN_ABOUT, _) => show_about_dialog_unborrowed(),
@@ -1380,7 +1643,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_TIMER if wparam == TIMER_POLL_PROGRESS => {
             let mut done_job: Option<FinishedJob> = None;
             let mut done_err: Option<String> = None;
-            let mut finished_handles: Option<ChildHandles> = None;
+            let mut finished_info: Option<(ChildHandles, bool)> = None;
 
             APP_STATE.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -1393,14 +1656,14 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                             }
                         }
                         if done_job.is_some() || done_err.is_some() {
-                            finished_handles = Some(state.handles);
+                            finished_info = Some((state.handles, state.is_winpe));
                             state.cancel_flag = None;
                             if let Some(ref job) = done_job {
                                 state.progress_view.active = false;
                                 state.progress_view.is_done = true;
                                 state.progress_view.percent = 100.0;
                                 match job {
-                                    FinishedJob::Clone1to1(r) => {
+                                    FinishedJob::Clone1to1(r, _) => {
                                         state.progress_view.avg_mbps = r.avg_speed_mbps;
                                         state.progress_view.bad_sectors = r.bad_sectors.len();
                                         state.progress_view.phase_label = "對烤完成".to_string();
@@ -1425,6 +1688,18 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                                             r.target_disk_id
                                         );
                                     }
+                                    FinishedJob::Align4k(r) => {
+                                        state.progress_view.avg_mbps = r.avg_speed_mbps;
+                                        state.progress_view.bad_sectors = 0;
+                                        state.progress_view.phase_label = "4K 平移完成".to_string();
+                                        state.progress_view.status_message = format!(
+                                            "分割區 #{} 已無損平移對齊：{} B → {} B（耗時 {:.1} 秒）",
+                                            r.partition_index,
+                                            r.old_start_bytes,
+                                            r.new_start_bytes,
+                                            r.elapsed_secs
+                                        );
+                                    }
                                 }
                             } else if let Some(ref err) = done_err {
                                 state.progress_view.active = false;
@@ -1437,33 +1712,42 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 }
             });
 
-            if let Some(handles) = finished_handles {
+            if let Some((handles, is_winpe)) = finished_info {
                 KillTimer(hwnd, TIMER_POLL_PROGRESS);
-                set_controls_enabled(handles, false);
+                set_controls_enabled(handles, false, is_winpe);
             }
             InvalidateRect(hwnd, null(), 0);
 
             if let Some(job) = done_job {
                 let msg = match job {
-                    FinishedJob::Clone1to1(r) => format!(
-                        "1:1 極速對烤完成！\n\n\
-                         總容量：{}\n實際寫入：{}\n偵測全零：{}\n略過寫入：{}\n\
-                         壞軌總數：{}\n總耗時：{:.2} 秒\n平均速度：{:.1} MB/s\n\
-                         來源 xxHash3：0x{:016X}{}",
-                        format_bytes_human(r.total_bytes),
-                        format_bytes_human(r.bytes_written),
-                        format_bytes_human(r.zero_bytes_detected),
-                        format_bytes_human(r.zero_bytes_skipped),
-                        r.bad_sectors.len(),
-                        r.elapsed_secs,
-                        r.avg_speed_mbps,
-                        r.source_xxh3,
-                        if r.target_xxh3.is_some() {
-                            "\n目標校驗：完全一致 ✓"
-                        } else {
-                            ""
+                    FinishedJob::Clone1to1(r, notes) => {
+                        let mut s = format!(
+                            "1:1 極速對烤完成！\n\n\
+                             總容量：{}\n實際寫入：{}\n偵測全零：{}\n略過寫入：{}\n\
+                             壞軌總數：{}\n總耗時：{:.2} 秒\n平均速度：{:.1} MB/s\n\
+                             來源 xxHash3：0x{:016X}{}",
+                            format_bytes_human(r.total_bytes),
+                            format_bytes_human(r.bytes_written),
+                            format_bytes_human(r.zero_bytes_detected),
+                            format_bytes_human(r.zero_bytes_skipped),
+                            r.bad_sectors.len(),
+                            r.elapsed_secs,
+                            r.avg_speed_mbps,
+                            r.source_xxh3,
+                            if r.target_xxh3.is_some() {
+                                "\n目標校驗：完全一致 ✓"
+                            } else {
+                                ""
+                            }
+                        );
+                        if !notes.is_empty() {
+                            s.push_str("\n\n【VSS 快照資訊】\n");
+                            for n in notes {
+                                s.push_str(&format!("• {}\n", n));
+                            }
                         }
-                    ),
+                        s
+                    }
                     FinishedJob::SmartClone(r, notes) => {
                         let mut s = format!(
                             "智慧克隆完成（{}）！\n\n\
@@ -1487,10 +1771,27 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         s.push_str("\n提示：若目標碟作為開機碟無法啟動，可點選工具列「修復開機引導」執行 UEFI/MBR bcdboot 重建。");
                         s
                     }
+                    FinishedJob::Align4k(r) => format!(
+                        "離線無損 4K 對齊平移完成！\n\n\
+                         分割區：#{}\n起始偏移：{} B → {} B\n平移方向：{}\n\
+                         HiddenSectors 同步：{}\nWAL 日誌：{}\n總耗時：{:.2} 秒\n平均速度：{:.1} MB/s",
+                        r.partition_index,
+                        r.old_start_bytes,
+                        r.new_start_bytes,
+                        r.direction.label_zh(),
+                        if r.hidden_sectors_updated {
+                            "已更新 ✓"
+                        } else {
+                            "不適用/略過"
+                        },
+                        r.journal_path.display(),
+                        r.elapsed_secs,
+                        r.avg_speed_mbps
+                    ),
                 };
                 msg_box(
                     hwnd,
-                    "SXPC 三鈊電腦 — 對烤完成",
+                    "SXPC 三鈊電腦 — 作業完成",
                     &msg,
                     MB_OK | MB_ICONINFORMATION,
                 );

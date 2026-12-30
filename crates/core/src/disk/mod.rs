@@ -1,6 +1,7 @@
 //! 跨平台區塊裝置抽象層與磁碟中繼資料型別。
 
 pub mod file_device;
+pub mod overlay_device;
 #[cfg(windows)]
 pub mod windows_disk;
 

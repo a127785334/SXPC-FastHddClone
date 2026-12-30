@@ -354,3 +354,61 @@ fn cli_m3_analyze_usage_and_smart_clone() {
     let _ = std::fs::remove_file(&dst_big_p);
     let _ = std::fs::remove_file(&dst_small_p);
 }
+
+#[test]
+fn cli_m4_align_4k_end_to_end() {
+    let img_p = temp_img("m4_cli_lba63");
+    let jrn_p = std::env::temp_dir().join(format!(
+        "sxpc_cli_m4_jrn_{}.journal.json",
+        std::process::id()
+    ));
+    let dev = FileBlockDevice::create_sized(&img_p, 16 * 1024 * 1024, 512).unwrap();
+    let old_lba = 63u32;
+    let sec_cnt = (8 * 1024 * 1024 / 512) as u32;
+    let mut mbr = [0u8; 512];
+    mbr[440..444].copy_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+    mbr[446] = 0x80;
+    mbr[446 + 4] = 0x07;
+    mbr[446 + 8..446 + 12].copy_from_slice(&old_lba.to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&sec_cnt.to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    dev.write_at(0, &mbr).unwrap();
+    dev.flush().unwrap();
+    drop(dev);
+
+    let s = img_p.to_str().unwrap();
+    let j = jrn_p.to_str().unwrap();
+
+    let dry_out = Command::new(cli_bin())
+        .args(["align-4k", "--target", s, "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "align-4k dry-run 失敗: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    assert!(String::from_utf8(dry_out.stdout).unwrap().contains("是 ✓"));
+
+    let run_out = Command::new(cli_bin())
+        .args(["align-4k", "--target", s, "--journal", j, "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "align-4k 執行失敗: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let insp = Command::new(cli_bin())
+        .args(["inspect", s])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    assert!(String::from_utf8(insp.stdout)
+        .unwrap()
+        .contains("4K 已對齊"));
+
+    let _ = std::fs::remove_file(&img_p);
+    let _ = std::fs::remove_file(&jrn_p);
+}

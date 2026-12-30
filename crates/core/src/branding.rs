@@ -19,7 +19,7 @@ pub const REPO_URL: &str = "https://github.com/a127785334/SXPC-FastHddClone";
 /// 軟體版本
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 里程碑標籤
-pub const MILESTONE_LABEL: &str = "M3";
+pub const MILESTONE_LABEL: &str = "Release";
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;

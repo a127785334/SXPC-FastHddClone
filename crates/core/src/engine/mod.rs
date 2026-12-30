@@ -4,6 +4,7 @@ pub mod clone_1to1;
 pub mod ring_buffer;
 pub mod safety;
 pub mod smart_clone;
+pub mod vss_hot_clone;
 #[cfg(windows)]
 pub mod windows_boot;
 
@@ -16,3 +17,4 @@ pub use smart_clone::{
     execute_smart_clone, plan_smart_clone, PartitionTransferPlan, SmartCloneMode,
     SmartCloneOptions, SmartClonePlan, SmartCloneProgress, SmartCloneReport,
 };
+pub use vss_hot_clone::{VssSessionSummary, VssSnapshotEntry};

@@ -48,7 +48,7 @@ pub fn validate_clone_safety(
 
     if !allow_truncate && dst.size_bytes < src.size_bytes {
         return Err(CloneError::SafetyBlocked(format!(
-            "目標硬碟容量（{}）小於來源硬碟容量（{}）。M1 目前為 1:1 逐扇區對烤模式，請選擇容量大於或等於來源的目標碟；「大容量烤到小容量」智慧縮容功能將於 M3 推出。",
+            "目標硬碟容量（{}）小於來源硬碟容量（{}）。目前為 1:1 逐扇區對烤模式，請選擇容量大於或等於來源的目標碟，或改選「智慧克隆：大烤小」模式依已用空間安全縮容。",
             format_bytes_human(dst.size_bytes),
             format_bytes_human(src.size_bytes)
         )));
@@ -56,7 +56,7 @@ pub fn validate_clone_safety(
 
     if dst.size_bytes > src.size_bytes {
         warnings.push(format!(
-            "目標硬碟容量（{}）大於來源硬碟（{}），1:1 對烤後尾端多餘空間將保持未配置（M3 將加入自動延展功能）。",
+            "目標硬碟容量（{}）大於來源硬碟（{}），1:1 對烤後尾端多餘空間將保持未配置（可改選「智慧克隆：小烤大」自動後移 WinRE 並擴展 C 槽）。",
             format_bytes_human(dst.size_bytes),
             format_bytes_human(src.size_bytes)
         ));
@@ -64,7 +64,7 @@ pub fn validate_clone_safety(
 
     if !is_winpe && src.is_system_disk {
         warnings.push(
-            "警告：來源為目前運作中之系統碟，M1 建議於 WinPE 離線環境對烤以確保檔案一致性（VSS 熱克隆將於 M4 加入）。"
+            "提示：來源為目前運作中之系統碟，建議勾選「Windows VSS 不重開機熱克隆」或於 WinPE 離線環境對烤，以確保 NTFS 系統檔一致性。"
                 .to_string(),
         );
     }

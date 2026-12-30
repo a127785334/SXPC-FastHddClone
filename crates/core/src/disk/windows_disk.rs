@@ -489,6 +489,25 @@ impl WindowsRawDisk {
         })
     }
 
+    /// 以唯讀 Direct I/O 開啟磁碟區或 VSS 快照裝置路徑（不呼叫 `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX`）。
+    pub fn open_readonly_volume(
+        path: &str,
+        size_bytes: u64,
+        logical_sector_size: u32,
+        physical_sector_size: u32,
+    ) -> Result<Self, CloneError> {
+        let handle = open_raw_handle(path, false, true)?;
+        Ok(Self {
+            handle,
+            io_lock: Mutex::new(()),
+            size_bytes,
+            logical_sector_size: logical_sector_size.max(512),
+            physical_sector_size: physical_sector_size.max(512),
+            writable: false,
+            _locked_volumes: None,
+        })
+    }
+
     /// 以可寫 Direct I/O 開啟目標實體磁碟，並自動鎖定與卸載該磁碟上所有掛載磁碟區。
     pub fn open_readwrite_locked(path: &str, disk_number: Option<u32>) -> Result<Self, CloneError> {
         let locked_volumes = if let Some(num) = disk_number {

@@ -8,6 +8,9 @@ use fast_hdd_clone_core::engine::{
     CloneOptions, ClonePhase, SmartCloneMode, SmartCloneOptions,
 };
 use fast_hdd_clone_core::fs::{analyze_disk_usage, format_fat32, Fat32FormatOptions};
+use fast_hdd_clone_core::partition::align_shift::{
+    execute_align_shift, plan_align_shift, resume_align_shift_from_journal, AlignShiftOptions,
+};
 use fast_hdd_clone_core::partition::convert::{
     check_gpt_to_mbr, check_mbr_to_gpt, convert_gpt_to_mbr, convert_mbr_to_gpt,
 };
@@ -89,6 +92,9 @@ enum Commands {
         /// 確認目標碟為全新/已清零，可跳過全零區塊寫入以加速
         #[arg(long)]
         target_clean_zero: bool,
+        /// [M4] 啟用 Windows VSS 不重開機熱克隆（對線上 NTFS 磁碟區建立快照）
+        #[arg(long)]
+        vss: bool,
         /// 單塊緩衝區大小 (MiB)
         #[arg(long, default_value_t = 4)]
         chunk_mb: usize,
@@ -235,9 +241,59 @@ enum Commands {
         /// 遇壞軌時降級單磁區重試並跳過補零
         #[arg(long)]
         skip_bad_sectors: bool,
+        /// [M4] 啟用 Windows VSS 不重開機熱克隆（對線上 NTFS 磁碟區建立快照）
+        #[arg(long)]
+        vss: bool,
         /// 僅輸出前置規劃評估，不寫入任何資料
         #[arg(long)]
         dry_run: bool,
+        /// 虛擬映像檔邏輯磁區大小
+        #[arg(long, default_value_t = 512)]
+        sector_size: u32,
+        /// 略過互動確認
+        #[arg(long)]
+        yes: bool,
+        /// 輸出 JSON 格式報告
+        #[arg(long)]
+        json: bool,
+    },
+    /// [M4] 離線無損 4K / 1MiB 對齊平移（含斷電保護 WAL 日誌與 NTFS/FAT32 HiddenSectors 同步）
+    #[command(name = "align-4k")]
+    Align4k {
+        /// 目標實體磁碟或映像檔路徑
+        #[arg(long)]
+        target: String,
+        /// 指定分割區序號（1 起算）；省略則自動挑選第一個未 4K 對齊分割區
+        #[arg(long)]
+        partition: Option<u32>,
+        /// 優先嘗試對齊至 1 MiB 邊界（空間不足時自動降級 4 KiB）
+        #[arg(long)]
+        prefer_1mib: bool,
+        /// WAL 斷電保護日誌檔路徑
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        /// 僅執行前置規劃，不寫入磁碟
+        #[arg(long)]
+        dry_run: bool,
+        /// 虛擬映像檔邏輯磁區大小
+        #[arg(long, default_value_t = 512)]
+        sector_size: u32,
+        /// 略過互動確認
+        #[arg(long)]
+        yes: bool,
+        /// 輸出 JSON 格式報告
+        #[arg(long)]
+        json: bool,
+    },
+    /// [M4] 從 WAL 斷電保護日誌檔續傳未完成之 4K 對齊平移作業
+    #[command(name = "resume-align-4k")]
+    ResumeAlign4k {
+        /// 目標實體磁碟或映像檔路徑
+        #[arg(long)]
+        target: String,
+        /// WAL 日誌檔路徑
+        #[arg(long)]
+        journal: PathBuf,
         /// 虛擬映像檔邏輯磁區大小
         #[arg(long, default_value_t = 512)]
         sector_size: u32,
@@ -486,14 +542,15 @@ fn run_clone(
     verify: bool,
     skip_bad_sectors: bool,
     target_clean_zero: bool,
+    use_vss: bool,
     chunk_mb: usize,
     yes: bool,
     json: bool,
 ) -> Result<(), String> {
     let (is_winpe, _) = detect_env_info();
 
-    let (src_info, src_dev): (DiskInfo, Arc<dyn BlockDevice>) =
-        open_source_for_clone(source, sector_size)?;
+    let (src_info, src_dev, vss_notes): (DiskInfo, Arc<dyn BlockDevice>, Vec<String>) =
+        open_source_for_clone(source, sector_size, use_vss)?;
     let (dst_info, dst_dev): (DiskInfo, Arc<dyn BlockDevice>) =
         open_target_for_clone(target, sector_size, src_dev.size_bytes())?;
 
@@ -512,6 +569,9 @@ fn run_clone(
             dst_info.model,
             format_bytes_human(dst_info.size_bytes)
         );
+        for n in &vss_notes {
+            println!("  [VSS] {}", n);
+        }
         for w in &safety.warnings {
             println!("  [警示] {}", w);
         }
@@ -612,10 +672,13 @@ fn run_clone(
     Ok(())
 }
 
+type SourceDeviceBundle = (DiskInfo, Arc<dyn BlockDevice>, Vec<String>);
+
 fn open_source_for_clone(
     source: &str,
     sector_size: u32,
-) -> Result<(DiskInfo, Arc<dyn BlockDevice>), String> {
+    use_vss: bool,
+) -> Result<SourceDeviceBundle, String> {
     #[cfg(windows)]
     if is_windows_raw_path(source) {
         let target_num = parse_physical_drive_num(source);
@@ -627,13 +690,33 @@ fn open_source_for_clone(
                     || (target_num.is_some() && Some(d.index) == target_num)
             })
             .ok_or_else(|| format!("找不到來源實體磁碟 {}", source))?;
+        if use_vss {
+            let vss_dev =
+                fast_hdd_clone_core::engine::vss_hot_clone::VssHotSourceDevice::open_for_disk(
+                    source, info.index,
+                )
+                .map_err(|e| e.to_string())?;
+            let sum = vss_dev.summary();
+            let mut notes = vec![format!(
+                "已為磁碟 #{} 建立 {} 個 VSS 凍結快照",
+                sum.disk_number,
+                sum.snapshots.len()
+            )];
+            notes.extend(sum.skipped_notes.clone());
+            return Ok((info, Arc::new(vss_dev), notes));
+        }
         let dev = fast_hdd_clone_core::disk::windows_disk::WindowsRawDisk::open_readonly(source)
             .map_err(|e| e.to_string())?;
-        return Ok((info, Arc::new(dev)));
+        return Ok((info, Arc::new(dev), Vec::new()));
+    }
+    if use_vss {
+        return Err(
+            "--vss 熱克隆僅支援 Windows 實體磁碟路徑（例如 \\\\.\\PhysicalDrive0）。".to_string(),
+        );
     }
     let f = FileBlockDevice::open_readonly(source, sector_size).map_err(|e| e.to_string())?;
     let info = f.to_disk_info(0).map_err(|e| e.to_string())?;
-    Ok((info, Arc::new(f)))
+    Ok((info, Arc::new(f), Vec::new()))
 }
 
 fn open_target_for_clone(
@@ -1047,6 +1130,7 @@ fn run_smart_clone(
     keep_guid: bool,
     no_move_winre: bool,
     skip_bad_sectors: bool,
+    use_vss: bool,
     dry_run: bool,
     sector_size: u32,
     yes: bool,
@@ -1065,7 +1149,12 @@ fn run_smart_clone(
     };
 
     let (is_winpe, _) = detect_env_info();
-    let (src_info, src_dev) = open_source_for_clone(source, sector_size)?;
+    let (src_info, src_dev, vss_notes) = open_source_for_clone(source, sector_size, use_vss)?;
+    if !json {
+        for n in &vss_notes {
+            println!("  [VSS] {}", n);
+        }
+    }
     let hint_size = target_size_mb
         .map(|m| m.saturating_mul(1024 * 1024))
         .unwrap_or_else(|| src_dev.size_bytes());
@@ -1264,6 +1353,197 @@ fn run_smart_clone(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_align_4k(
+    target: &str,
+    partition: Option<u32>,
+    prefer_1mib: bool,
+    journal: Option<PathBuf>,
+    dry_run: bool,
+    sector_size: u32,
+    yes: bool,
+    json: bool,
+) -> Result<(), String> {
+    let opts = AlignShiftOptions {
+        partition_index: partition,
+        prefer_1mib,
+        block_size: 4 * 1024 * 1024,
+        journal_path: journal,
+    };
+
+    if dry_run {
+        let dev = open_inspect_device(target, sector_size)?;
+        let plan = plan_align_shift(dev.as_ref(), &opts).map_err(|e| e.to_string())?;
+        if json {
+            let s = serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?;
+            println!("{}", s);
+        } else {
+            print_banner();
+            println!(
+                "4K 對齊平移預檢：分割區 #{} ({}) | 檔案系統：{} | 可執行：{}",
+                plan.partition.index,
+                plan.partition.name,
+                plan.fs_kind.label_zh(),
+                if plan.eligible { "是 ✓" } else { "否 ✗" }
+            );
+            if plan.already_aligned {
+                println!(
+                    "此分割區已達目標對齊邊界（偏移 {} B），無需平移。",
+                    plan.old_start_bytes
+                );
+            } else {
+                println!(
+                    "起始偏移：{} B → {} B（差值 {} B / {} / {} 區塊）",
+                    plan.old_start_bytes,
+                    plan.new_start_bytes,
+                    plan.delta_bytes,
+                    plan.direction.label_zh(),
+                    plan.total_blocks
+                );
+            }
+            for w in &plan.warnings {
+                println!("  [警示] {}", w);
+            }
+            for b in &plan.blocking_reasons {
+                println!("  [阻礙] {}", b);
+            }
+        }
+        return if plan.eligible {
+            Ok(())
+        } else {
+            Err("未通過 4K 對齊平移安全預檢。".to_string())
+        };
+    }
+
+    let dev = open_rw_target_checked(target, sector_size)?;
+    let plan = plan_align_shift(dev.as_ref(), &opts).map_err(|e| e.to_string())?;
+    if !plan.eligible {
+        return Err(format!(
+            "4K 對齊平移安全攔截：\n{}",
+            plan.blocking_reasons.join("\n")
+        ));
+    }
+    if plan.already_aligned {
+        if json {
+            let rep = execute_align_shift(
+                dev.as_ref(),
+                &opts,
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        } else {
+            print_banner();
+            println!(
+                "分割區 #{} 已對齊（偏移 {} B），無需平移。",
+                plan.partition.index, plan.old_start_bytes
+            );
+        }
+        return Ok(());
+    }
+
+    confirm_destructive(
+        target,
+        &format!(
+            "離線無損 4K 平移分割區 #{} ({} → {})",
+            plan.partition.index, plan.old_start_bytes, plan.new_start_bytes
+        ),
+        yes,
+    )?;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let rep = execute_align_shift(dev.as_ref(), &opts, cancel, |p| {
+        if json {
+            return;
+        }
+        let pct = if p.total_bytes > 0 {
+            (p.bytes_moved as f64 / p.total_bytes as f64) * 100.0
+        } else {
+            100.0
+        };
+        print!(
+            "\r[4K 平移] {:5.1}% | 區塊 {}/{} | {:.1} MB/s   ",
+            pct, p.completed_blocks, p.total_blocks, p.speed_mbps
+        );
+        let _ = io::stdout().flush();
+    })
+    .map_err(|e| e.to_string())?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("\n");
+        println!(
+            "4K 對齊平移完成！分割區 #{}：{} B → {} B（{}）",
+            rep.partition_index,
+            rep.old_start_bytes,
+            rep.new_start_bytes,
+            rep.direction.label_zh()
+        );
+        println!(
+            "HiddenSectors 同步：{} | WAL 日誌：{} | 耗時：{:.2} 秒",
+            if rep.hidden_sectors_updated {
+                "已更新 ✓"
+            } else {
+                "不適用/略過"
+            },
+            rep.journal_path.display(),
+            rep.elapsed_secs
+        );
+    }
+    Ok(())
+}
+
+fn run_resume_align_4k(
+    target: &str,
+    journal: &Path,
+    sector_size: u32,
+    yes: bool,
+    json: bool,
+) -> Result<(), String> {
+    confirm_destructive(
+        target,
+        &format!("從 WAL 日誌續傳 4K 平移 ({})", journal.display()),
+        yes,
+    )?;
+    let dev = open_rw_target_checked(target, sector_size)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let rep = resume_align_shift_from_journal(dev.as_ref(), journal, cancel, |p| {
+        if json {
+            return;
+        }
+        let pct = if p.total_bytes > 0 {
+            (p.bytes_moved as f64 / p.total_bytes as f64) * 100.0
+        } else {
+            100.0
+        };
+        print!(
+            "\r[續傳 4K 平移] {:5.1}% | 區塊 {}/{} | {:.1} MB/s   ",
+            pct, p.completed_blocks, p.total_blocks, p.speed_mbps
+        );
+        let _ = io::stdout().flush();
+    })
+    .map_err(|e| e.to_string())?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("\n");
+        println!(
+            "續傳 4K 對齊平移完成！自區塊 #{} 續傳至完成（{} B → {} B）",
+            rep.resumed_from_block, rep.old_start_bytes, rep.new_start_bytes
+        );
+    }
+    Ok(())
+}
+
 fn print_no_arg_guide() {
     print_banner();
     println!("這是命令列引擎工具 (CLI)。常用指令：");
@@ -1271,8 +1551,12 @@ fn print_no_arg_guide() {
     println!("  sxpc-clone-cli list                 列出本機實體磁碟與 4K 對齊狀態");
     println!("  sxpc-clone-cli inspect <裝置路徑>   檢視 MBR / GPT 分割表細節");
     println!("  sxpc-clone-cli analyze-usage <路徑> 分析 NTFS $Bitmap / FAT32 已用空間與尾端邊界");
-    println!("  sxpc-clone-cli clone --source ... --target ... [--verify]");
-    println!("  sxpc-clone-cli smart-clone --source ... --target ... [--mode auto|small-to-large|large-to-small]");
+    println!("  sxpc-clone-cli clone --source ... --target ... [--vss] [--verify]");
+    println!("  sxpc-clone-cli smart-clone --source ... --target ... [--mode auto|small-to-large|large-to-small] [--vss]");
+    println!(
+        "  sxpc-clone-cli align-4k --target ... [--partition N] [--prefer-1mib] [--journal ...]"
+    );
+    println!("  sxpc-clone-cli resume-align-4k --target ... --journal ...");
     println!("  sxpc-clone-cli init --target ... --style <mbr|gpt>");
     println!("  sxpc-clone-cli create-part --target ... --kind fat32 --format-fat32");
     println!("  sxpc-clone-cli format-fat32 --target ... --label SXPC_FAT32");
@@ -1315,6 +1599,7 @@ fn main() -> ExitCode {
             verify,
             skip_bad_sectors,
             target_clean_zero,
+            vss,
             chunk_mb,
             yes,
             json,
@@ -1325,6 +1610,7 @@ fn main() -> ExitCode {
             verify,
             skip_bad_sectors,
             target_clean_zero,
+            vss,
             chunk_mb,
             yes,
             json,
@@ -1388,6 +1674,7 @@ fn main() -> ExitCode {
             keep_guid,
             no_move_winre,
             skip_bad_sectors,
+            vss,
             dry_run,
             sector_size,
             yes,
@@ -1400,11 +1687,38 @@ fn main() -> ExitCode {
             keep_guid,
             no_move_winre,
             skip_bad_sectors,
+            vss,
             dry_run,
             sector_size,
             yes,
             json,
         ),
+        Commands::Align4k {
+            target,
+            partition,
+            prefer_1mib,
+            journal,
+            dry_run,
+            sector_size,
+            yes,
+            json,
+        } => run_align_4k(
+            &target,
+            partition,
+            prefer_1mib,
+            journal,
+            dry_run,
+            sector_size,
+            yes,
+            json,
+        ),
+        Commands::ResumeAlign4k {
+            target,
+            journal,
+            sector_size,
+            yes,
+            json,
+        } => run_resume_align_4k(&target, &journal, sector_size, yes, json),
     };
 
     match res {
