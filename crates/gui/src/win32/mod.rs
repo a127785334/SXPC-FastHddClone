@@ -8,11 +8,15 @@
 //! - `wnd_proc` 全程以 `catch_unwind` 包覆，並安裝全域 panic hook 寫入 `%TEMP%\SXPC-FastHddClone-crash.log`
 //!   及顯示錯誤對話框（非 `--smoke-test` 模式），絕不靜默閃退。
 
+mod about_dialog;
 mod banner;
 mod controls;
 mod disk_canvas;
+mod m2_tools;
+mod qr_sxpc;
 mod theme;
 
+use about_dialog::{decode_business_card_bgra, show_about_dialog_window};
 use banner::draw_hero_banner;
 use controls::{draw_bottom_panel, ProgressView};
 use disk_canvas::{draw_disk_canvas, hit_test_disk_card, total_content_height};
@@ -25,9 +29,11 @@ use fast_hdd_clone_core::engine::{
 };
 use fast_hdd_clone_core::simd::{detect_cpu_isa, CpuIsaInfo};
 use fast_hdd_clone_core::text_zhtw::{format_bytes_human, to_utf16_null};
-use fast_hdd_clone_core::{
-    verify_brand_integrity, version_badge, APP_FULL_TITLE, COPYRIGHT, REPO_URL,
+use fast_hdd_clone_core::{verify_brand_integrity, version_badge, APP_FULL_TITLE};
+use m2_tools::{
+    run_convert_mbr_gpt_workflow, run_create_or_format_workflow, run_init_disk_workflow,
 };
+use qr_sxpc::qr_matrix_dimensions;
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -45,8 +51,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkColor, SetTextColor, UpdateWindow,
-    HBRUSH, HDC, PAINTSTRUCT, SRCCOPY,
+    DeleteObject, EndPaint, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC, SelectObject,
+    SetBkColor, SetTextColor, UpdateWindow, HBRUSH, HDC, LOGPIXELSX, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -56,13 +62,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, KillTimer,
     LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetTimer, ShowWindow, TranslateMessage, BM_GETCHECK,
-    BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-    CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, IDYES,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SW_SHOW, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    RegisterClassExW, SendMessageW, SetTimer, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    BM_GETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING,
+    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDYES,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SPI_GETWORKAREA,
+    SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 // 控制項 ID 與自訂訊息
@@ -70,6 +76,9 @@ const ID_BTN_REFRESH: isize = 1001;
 const ID_BTN_START: isize = 1002;
 const ID_BTN_CANCEL: isize = 1003;
 const ID_BTN_ABOUT: isize = 1004;
+const ID_BTN_INIT: isize = 1005;
+const ID_BTN_CONVERT: isize = 1006;
+const ID_BTN_FORMAT: isize = 1007;
 const ID_CB_SOURCE: isize = 1010;
 const ID_CB_TARGET: isize = 1011;
 const ID_CHK_BAD_SECTOR: isize = 1020;
@@ -82,7 +91,7 @@ const WM_APP_INITIAL_SCAN: u32 = 0x8001;
 const BM_SETCHECK: u32 = 0x00F1;
 const WM_SETFONT: u32 = 0x0030;
 
-const BANNER_H_BASE: i32 = 92;
+const BANNER_H_BASE: i32 = 106;
 const TOOLBAR_H_BASE: i32 = 44;
 const BOTTOM_H_BASE: i32 = 188;
 const BST_CHECKED: usize = 1;
@@ -99,6 +108,9 @@ struct ChildHandles {
     btn_refresh: HWND,
     btn_start: HWND,
     btn_cancel: HWND,
+    btn_init: HWND,
+    btn_convert: HWND,
+    btn_format: HWND,
     btn_about: HWND,
     cb_source: HWND,
     cb_target: HWND,
@@ -245,13 +257,22 @@ fn layout_children(handles: ChildHandles, dpi: u32) {
     // 全部使用 bRepaint = 0，完成後統一 InvalidateRect，避免同步重繪觸發訊息重入
     unsafe {
         let mut x = pad;
-        MoveWindow(handles.btn_refresh, x, btn_y, scale_px(124, dpi), btn_h, 0);
-        x += scale_px(134, dpi);
-        MoveWindow(handles.btn_start, x, btn_y, scale_px(148, dpi), btn_h, 0);
-        x += scale_px(158, dpi);
-        MoveWindow(handles.btn_cancel, x, btn_y, scale_px(96, dpi), btn_h, 0);
+        let gap = scale_px(7, dpi);
+        MoveWindow(handles.btn_refresh, x, btn_y, scale_px(108, dpi), btn_h, 0);
+        x += scale_px(108, dpi) + gap;
+        MoveWindow(handles.btn_start, x, btn_y, scale_px(126, dpi), btn_h, 0);
+        x += scale_px(126, dpi) + gap;
+        MoveWindow(handles.btn_cancel, x, btn_y, scale_px(76, dpi), btn_h, 0);
+        x += scale_px(76, dpi) + scale_px(14, dpi);
 
-        let about_w = scale_px(156, dpi);
+        // M2 磁碟工具按鈕群
+        MoveWindow(handles.btn_init, x, btn_y, scale_px(120, dpi), btn_h, 0);
+        x += scale_px(120, dpi) + gap;
+        MoveWindow(handles.btn_convert, x, btn_y, scale_px(142, dpi), btn_h, 0);
+        x += scale_px(142, dpi) + gap;
+        MoveWindow(handles.btn_format, x, btn_y, scale_px(104, dpi), btn_h, 0);
+
+        let about_w = scale_px(154, dpi);
         MoveWindow(
             handles.btn_about,
             client.right - pad - about_w,
@@ -329,6 +350,9 @@ fn set_controls_enabled(handles: ChildHandles, running: bool) {
     unsafe {
         EnableWindow(handles.btn_refresh, idle);
         EnableWindow(handles.btn_start, idle);
+        EnableWindow(handles.btn_init, idle);
+        EnableWindow(handles.btn_convert, idle);
+        EnableWindow(handles.btn_format, idle);
         EnableWindow(handles.cb_source, idle);
         EnableWindow(handles.cb_target, idle);
         EnableWindow(handles.chk_bad_sector, idle);
@@ -589,53 +613,52 @@ fn show_about_dialog_unborrowed() {
         let state = guard.as_ref()?;
         Some((
             state.handles.hwnd,
+            state.dpi,
             state.is_winpe,
             state.cpu_isa.display_label.clone(),
         ))
     });
-    let Some((hwnd, is_winpe, isa_label)) = snap else {
+    if let Some((hwnd, dpi, is_winpe, isa_label)) = snap {
+        show_about_dialog_window(hwnd, dpi, is_winpe, isa_label);
+    }
+}
+
+fn get_selected_disk_snap() -> Option<(HWND, u32, bool, DiskInfo)> {
+    APP_STATE.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return None;
+        };
+        let state = guard.as_ref()?;
+        let disk = state.source_idx.and_then(|i| state.disks.get(i).cloned())?;
+        Some((state.handles.hwnd, state.dpi, state.is_winpe, disk))
+    })
+}
+
+fn run_m2_action(kind: isize) {
+    let Some((hwnd, dpi, is_winpe, disk)) = get_selected_disk_snap() else {
+        let parent = APP_STATE.with(|c| {
+            c.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.handles.hwnd))
+                .unwrap_or(null_mut())
+        });
+        msg_box(
+            parent,
+            APP_FULL_TITLE,
+            "請先在上方磁碟清單點選（或在來源下拉選單選擇）要整備的目標硬碟。",
+            MB_OK | MB_ICONWARNING,
+        );
         return;
     };
-
-    let integrity = if verify_brand_integrity() {
-        "通過 ✓"
-    } else {
-        "警告：來源識別已遭修改"
+    let changed = match kind {
+        ID_BTN_INIT => run_init_disk_workflow(hwnd, &disk, is_winpe),
+        ID_BTN_CONVERT => run_convert_mbr_gpt_workflow(hwnd, &disk, is_winpe),
+        ID_BTN_FORMAT => run_create_or_format_workflow(hwnd, dpi, &disk, is_winpe),
+        _ => false,
     };
-    let text = format!(
-        "{}\n版本：{}\n\n\
-         專為電腦維修業同行打造的開源極速硬碟對烤與磁碟整備工具。\n\
-         免安裝單檔綠色版，原生支援 Win8 / Win10 / Win11 與精簡 WinPE。\n\n\
-         【目前環境】\n\
-         • 執行模式：{}\n\
-         • CPU 指令集：{}\n\
-         • 品牌來源完整性 (GPLv3 §7b)：{}\n\n\
-         【授權與署名】\n\
-         {}\n\
-         依 GNU GPLv3 授權開源，衍生版本請保留「SXPC 三鈊電腦」署名。\n\
-         GitHub：{}\n\n\
-         【後續路線圖】\n\
-         M2：MBR ↔ GPT 無損轉換、格式化 (含 >32GB FAT32)\n\
-         M3：小烤大自動擴展 (含 WinRE 後移)、大烤小智慧縮容\n\
-         M4：Windows VSS 熱克隆、離線無損 4K 對齊平移",
-        APP_FULL_TITLE,
-        version_badge(),
-        if is_winpe {
-            "WinPE 救援模式"
-        } else {
-            "Windows 桌面模式"
-        },
-        isa_label,
-        integrity,
-        COPYRIGHT,
-        REPO_URL
-    );
-    msg_box(
-        hwnd,
-        "關於 SXPC 三鈊電腦 FastHddClone",
-        &text,
-        MB_OK | MB_ICONINFORMATION,
-    );
+    if changed {
+        refresh_disks_unborrowed();
+    }
 }
 
 fn paint_window(hwnd: HWND) {
@@ -746,12 +769,18 @@ fn handle_smoke_timer(hwnd: HWND) {
     }
     let brand_ok = verify_brand_integrity();
     let panicked = PANIC_OCCURRED.load(Ordering::Relaxed);
-    let ok = paints >= 1 && scan_completed && brand_ok && !panicked;
+    let card_info = decode_business_card_bgra()
+        .map(|(w, h, _)| format!("{}x{}", w, h))
+        .unwrap_or_else(|_| "ERR".to_string());
+    let (qr_w, qr_h) = qr_matrix_dimensions();
+    let card_ok = card_info == "1853x884";
+    let qr_ok = qr_w == 25 && qr_h == 25;
+    let ok = paints >= 1 && scan_completed && brand_ok && card_ok && qr_ok && !panicked;
     SMOKE_OK.store(ok, Ordering::Relaxed);
 
     let report = format!(
-        "window_created=true\npaint_count={}\ndisks_found={}\nscan_completed={}\nbrand_integrity={}\npanicked={}\n",
-        paints, disks_found, scan_completed, brand_ok, panicked
+        "window_created=true\npaint_count={}\ndisks_found={}\nscan_completed={}\nbrand_integrity={}\ncard_decoded={}\nqr_matrix={}x{}\npanicked={}\n",
+        paints, disks_found, scan_completed, brand_ok, card_info, qr_w, qr_h, panicked
     );
     SMOKE_LOG_PATH.with(|cell| {
         if let Ok(g) = cell.try_borrow() {
@@ -803,6 +832,33 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 fonts.body,
             );
             EnableWindow(btn_cancel, 0);
+            let btn_init = create_child(
+                hwnd,
+                hinst,
+                "BUTTON",
+                "初始化 MBR/GPT",
+                BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                ID_BTN_INIT,
+                fonts.small_bold,
+            );
+            let btn_convert = create_child(
+                hwnd,
+                hinst,
+                "BUTTON",
+                "MBR↔GPT 無損轉換",
+                BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                ID_BTN_CONVERT,
+                fonts.small_bold,
+            );
+            let btn_format = create_child(
+                hwnd,
+                hinst,
+                "BUTTON",
+                "建區/格式化",
+                BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                ID_BTN_FORMAT,
+                fonts.small_bold,
+            );
             let btn_about = create_child(
                 hwnd,
                 hinst,
@@ -810,7 +866,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 "關於 SXPC 三鈊電腦",
                 BS_PUSHBUTTON as u32 | WS_TABSTOP,
                 ID_BTN_ABOUT,
-                fonts.body,
+                fonts.small_bold,
             );
 
             let cb_source = create_child(
@@ -869,6 +925,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 btn_refresh,
                 btn_start,
                 btn_cancel,
+                btn_init,
+                btn_convert,
+                btn_format,
                 btn_about,
                 cb_source,
                 cb_target,
@@ -1017,6 +1076,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         flag.store(true, Ordering::Relaxed);
                         InvalidateRect(hwnd, null(), 0);
                     }
+                }
+                (ID_BTN_INIT, _) | (ID_BTN_CONVERT, _) | (ID_BTN_FORMAT, _) => {
+                    run_m2_action(id);
                 }
                 (ID_BTN_ABOUT, _) => show_about_dialog_unborrowed(),
                 (ID_CB_SOURCE, c) if c == CBN_SELCHANGE => {
@@ -1306,15 +1368,41 @@ pub fn run_app() {
         }
 
         let title = to_utf16_null(&format!("{}  {}", APP_FULL_TITLE, version_badge()));
+        let screen_hdc = GetDC(null_mut());
+        let desk_dpi = if !screen_hdc.is_null() {
+            let d = GetDeviceCaps(screen_hdc, LOGPIXELSX as i32);
+            ReleaseDC(null_mut(), screen_hdc);
+            if d >= 72 {
+                d as u32
+            } else {
+                96
+            }
+        } else {
+            96
+        };
+        let mut work: RECT = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 800,
+        };
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut _, 0);
+        let work_w = (work.right - work.left).max(800);
+        let work_h = (work.bottom - work.top).max(600);
+        let win_w = scale_px(1160, desk_dpi).min(work_w - 20);
+        let win_h = scale_px(740, desk_dpi).min(work_h - 20);
+        let win_x = work.left + (work_w - win_w) / 2;
+        let win_y = work.top + (work_h - win_h) / 2;
+
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1060,
-            680,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             null_mut(),
             null_mut(),
             hinst,

@@ -11,6 +11,7 @@ description = "SXPC(三鈊電腦) FastHddClone (Zh-Tw) 核心硬碟對烤與磁�
 crc32fast.workspace = true
 xxhash-rust.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
@@ -20,6 +21,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

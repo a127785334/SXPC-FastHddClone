@@ -4,6 +4,7 @@ pub mod branding;
 pub mod disk;
 pub mod engine;
 pub mod error;
+pub mod fs;
 pub mod partition;
 pub mod simd;
 pub mod text_zhtw;

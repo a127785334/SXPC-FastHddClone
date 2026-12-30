@@ -7,59 +7,62 @@
 
 ---
 
-## 目前進度：Milestone 1（M1）
+## 目前進度：Milestone 2（M2 · v0.2.0）
 
 ### 核心特色
 1. **極致單檔可攜（WinPE 友善）**：
-   - 使用 **Rust + 原生 Win32/GDI 自繪介面**，不依賴 .NET、Edge WebView2、DirectX/OpenGL 或 Visual C++ Runtime（靜態連結 `+crt-static`）。
+   - 使用 **Rust + 原生 Win32/GDI 自繪介面**，不依賴 .NET、Edge WebView2、GDI+、DirectX/OpenGL 或 Visual C++ Runtime（靜態連結 `+crt-static`）。
    - 直接丟進微PE / 優啟通 / Ventoy / 自製 WinPE 隨身碟即可秒開。
-2. **老電腦相容保證（支援至 Intel 第 4 代與更舊主機板）**：
-   - 編譯基準嚴格維持 **x86_64 + SSE2**，絕不全域編入 AVX2 指令（避免第 4 代無 AVX2 的 Pentium/Celeron 或第 2/3 代老 CPU 發生 `STATUS_ILLEGAL_INSTRUCTION` 當機）。
-   - 僅在執行期偵測支援時，才自動切換 **AVX2 向量加速** 進行全零區塊偵測。
-3. **繁體中文（Zh-Tw）安全設計**：
-   - 內部統一 UTF-8，與 Windows API 一律走 `*W` (UTF-16LE) 寬字元介面，安全處理「鈊」（`U+920A`）與 Big5 常見難字/邊界字元（如許功蓋）。
-   - 內建 UTF-8 manifest (`activeCodePage=UTF-8`) 與主控台 Code Page 65001 初始化。
-   - 字串表格對齊與截斷依東亞顯示寬度計算，絕不切半 UTF-8 字元導致閃退。
-4. **M1 已完成功能**：
-   - **實體磁碟掃描與視覺化**：型號、介面（NVMe/SATA/USB）、邏輯/實體磁區規格、S.M.A.R.T. 基礎健康預檢、系統碟警示標記。
-   - **MBR（含 EBR 擴展/邏輯鏈）與 GPT 解析**：支援 GPT CRC32 雙重驗證、主表頭損壞時自動回退備份表頭、UTF-16LE 繁中分割區名稱解碼。
-   - **4K / 1MiB 對齊燈號檢測**：一眼辨識傳統未對齊分割區（例如 LBA 63）。
-   - **1:1 極速逐扇區對烤引擎**：
-     - 4 KiB 對齊緩衝池 + 雙執行緒生產者-消費者管線（Direct Raw I/O `FILE_FLAG_NO_BUFFERING`）。
-     - 目標碟寫入前自動鎖定並卸載所屬磁碟區（`FSCTL_LOCK_VOLUME` / `FSCTL_DISMOUNT_VOLUME`），結束後通知 Windows 重讀分割表。
-     - **安全零塊策略**：預設仍會將來源全零區寫入目標 `0x00`（防止覆寫舊硬碟時殘留垃圾資料）；僅在勾選「目標為全新/已清零碟」時跳過全零寫入加速。
-     - **壞軌救援**：遇讀取錯誤自動降級至單磁區重試、補零並精確記錄壞軌 LBA。
-     - **xxHash3 全碟完整性校驗**（選配）。
-   - **多層防誤寫安全防護**：桌面模式硬鎖禁止覆寫運作中系統碟（WinPE 模式解除並顯示警示）、禁止同碟對烤、禁止寫入唯讀裝置與 M1 容量不足目標碟。
-   - **雙介面支援**：
-     - `SXPC-FastHddClone.exe`：原生自繪硬碟主題橫幅與類 DiskGenius 分割區視覺條 GUI。
-     - `sxpc-clone-cli.exe`：命令列工具（適合維修批次自動化腳本與 CI 測試）。
+2. **品牌視覺與名片整合**：
+   - 頂部自繪雙硬碟對烤橫幅內嵌 **`LINE @sxpc` 25×25 高清晰二維條碼**（整數像素白底卡片，方便同行或客戶直接掃碼聯繫）。
+   - 「關於 SXPC 三鈊電腦」升級為**自繪模態視窗**，完整內嵌三鈊電腦官方名片圖檔（純 Rust JPEG 解碼，零外部依賴）。
+   - 主視窗啟動時自動依系統 DPI 與螢幕工作區置中縮放，防止 125%/150% 高縮放螢幕截切右側徽章或按鈕。
+3. **老電腦相容保證（支援至 Intel 第 4 代與更舊主機板）**：
+   - 編譯基準嚴格維持 **x86_64 + SSE2**，僅在執行期偵測支援時才自動切換 **AVX2 向量加速**。
+4. **繁體中文（Zh-Tw）安全設計**：
+   - 內部統一 UTF-8，與 Windows API 一律走 `*W` (UTF-16LE) 寬字元介面，完整保護「鈊」（`U+920A`）與 Big5 邊界字元。
+
+### 已完成功能（M1 + M2）
+- **M1**：
+  - 實體磁碟掃描與類 DiskGenius 分割區視覺條、MBR / EBR / GPT（含備份 GPT 自動回退）解析、4K / 1MiB 對齊燈號、S.M.A.R.T. 基礎預檢。
+  - **1:1 極速逐扇區對烤引擎**（4K 對齊緩衝池、雙執行緒 Ring Buffer、安全全零寫入策略、壞軌單磁區重試補零並記錄 LBA、選配全碟 `xxHash3` 校驗）。
+  - 桌面模式硬鎖禁止覆寫運作中系統碟（WinPE 模式解除並顯示警示）、寫入前自動鎖定與卸載目標磁碟區。
+- **M2（本次新增）**：
+  - **未格式化 / RAW 磁碟初始化**：一鍵初始化為 **GPT** 或 **MBR**，並清除首尾舊分割表殘留簽章。
+  - **強制 1MiB / 4K 對齊建立分割區**：自動選擇最大未配置空間對齊建區（GPT 支援繁體中文分割區名稱）。
+  - **三合一格式化引擎**：
+    - **純 Rust FAT32 格式化**（突破 Windows 內建 **32 GiB** 上限，支援 **33 MiB – 2 TiB** 並強制資料區 4K 對齊）。
+    - **Windows 原生 NTFS / exFAT 快速格式化**（動態呼叫 `fmifs.dll!FormatEx`，失敗時自動回退 `format.com`）。
+  - **無損 MBR ↔ GPT 轉換**：
+    - 轉換前執行完整安全預檢（檢查 LBA 34 首尾 GPT 保留區、重疊、MBR 4 槽位上限、2 TiB 上限、MSR 提醒）。
+    - 透過 VBR 識別精準分辨 NTFS (`0x07`) 與 FAT32 (`0x0C`)；GPT→MBR 自動清零主/備份 GPT 殘留。
+    - 轉換前自動於 `%TEMP%` 產生可驗證雜湊 (`xxh3`) 之 **Rollback 回溯備份檔**（`.sxpcbak`），支援 `restore-pt` 一鍵還原。
+  - **UEFI 引導修復輔助**（`bcdboot` 封裝，待 M3 系統碟轉換精靈整合）。
 
 ---
 
 ## 下載與安全測試建議
 
-1. 前往本倉庫的 **Actions** 頁面，點選最新的綠色成功建置，下載成品 **`SXPC-FastHddClone-Windows-x64-M1`**。
-2. 內含：
-   - `SXPC-FastHddClone.exe`（圖形介面，需系統管理員身分）
-   - `sxpc-clone-cli.exe`（命令列工具）
-   - `SHA256SUMS.txt`、`LICENSE`、`NOTICE`
-3. **實測提醒**：M1 初步測試請務必先在 **VMware / VirtualBox / Hyper-V 虛擬機** 或 **報廢測試硬碟** 進行，切勿直接對客戶重要資料硬碟測試！
+1. 前往本倉庫的 **Actions** 頁面，點選最新的綠色成功建置，下載成品 **`SXPC-FastHddClone-Windows-x64-M2`**。
+2. **實測提醒**：請務必先在 **VMware / VirtualBox / Hyper-V 虛擬機** 或 **空白／報廢測試硬碟** 測試，切勿直接對客戶重要資料硬碟操作！
 
 ### CLI 快速指令範例
 ```powershell
 sxpc-clone-cli.exe version
 sxpc-clone-cli.exe list
 sxpc-clone-cli.exe inspect \\.\PhysicalDrive0
-sxpc-clone-cli.exe bench-zero --size-mb 256
 sxpc-clone-cli.exe clone --source src.img --target dst.img --verify
+sxpc-clone-cli.exe init --target disk.img --style gpt
+sxpc-clone-cli.exe create-part --target disk.img --kind fat32 --label SXPC_DATA --format-fat32
+sxpc-clone-cli.exe format-fat32 --target disk.img --label SXPC_FAT32
+sxpc-clone-cli.exe convert --target disk.img --to mbr --backup backup.sxpcbak
+sxpc-clone-cli.exe restore-pt --target disk.img --backup backup.sxpcbak
 ```
 
 ---
 
 ## 後續開發路線圖
 
-- **M2**：未格式化 / RAW 磁碟初始化、4K 對齊建立分割區、格式化（NTFS / exFAT / **突破 32GB 限制之 FAT32**）、無損 MBR ↔ GPT 轉換（含系統碟 ESP + UEFI 引導重建）。
 - **M3**：檔案系統感知智慧克隆（只複製已使用空間）、**小容量烤到大容量**（含自動後移尾端 WinRE 復原分割區）、**大容量烤到小容量**、克隆後 Disk GUID 衝突修復與 BCD 引導修復。
 - **M4**：Windows VSS 不重開機熱克隆、帶斷電保護日誌的離線無損 4K 對齊平移。
-- **M5**：繁中 WinPE 救援隨身碟一鍵打包腳本（支援 Intel VMD / NVMe / RAID 驅動注入）與完整公開發布。
+- **M5**：繁中 WinPE 救援隨身碟一鍵打包腳本（支援 Intel VMD / NVMe / RAID 驅動注入）與公開發布。

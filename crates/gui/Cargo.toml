@@ -15,6 +15,7 @@ path = "src/main.rs"
 fast_hdd_clone_core = { path = "../core" }
 
 [target.'cfg(windows)'.dependencies]
+jpeg-decoder.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

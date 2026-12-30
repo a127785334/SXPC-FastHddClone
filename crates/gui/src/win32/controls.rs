@@ -211,7 +211,7 @@ pub fn draw_bottom_panel(
 
     draw_text_ex(
         hdc,
-        "M2: MBR↔GPT/格式化 · M3: 大烤小/小烤大",
+        "M3: 智慧大烤小/小烤大 · M4: VSS 熱克隆",
         &RECT {
             left: rect.right - pad - scale_px(260, dpi),
             top: tel_top,

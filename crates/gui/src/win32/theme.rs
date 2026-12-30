@@ -270,33 +270,6 @@ pub fn draw_text_ex(hdc: HDC, text: &str, rect: &RECT, font: HFONT, color: COLOR
     }
 }
 
-/// 繪製小膠囊徽章（Badge Pill），回傳徽章實際寬度。
-pub fn draw_pill(
-    hdc: HDC,
-    x: i32,
-    y_center: i32,
-    height: i32,
-    text: &str,
-    font: HFONT,
-    bg: COLORREF,
-    border: COLORREF,
-    fg: COLORREF,
-    pad_x: i32,
-) -> i32 {
-    let est_w = fast_hdd_clone_core::text_zhtw::str_display_width(text) as i32
-        * ((height * 4) / 11).max(6)
-        + pad_x * 2;
-    let r = RECT {
-        left: x,
-        top: y_center - height / 2,
-        right: x + est_w,
-        bottom: y_center + height / 2,
-    };
-    draw_rounded_rect(hdc, &r, height, bg, border, 1);
-    draw_text_ex(hdc, text, &r, font, fg, DT_CENTER);
-    est_w
-}
-
 pub const ALIGN_LEFT: u32 = DT_LEFT;
 pub const ALIGN_CENTER: u32 = DT_CENTER;
 pub const ALIGN_RIGHT: u32 = DT_RIGHT;

@@ -22,7 +22,7 @@ fn main() {
 
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.0.0" processorArchitecture="amd64" name="SXPC.FastHddClone" type="win32"/>
+  <assemblyIdentity version="0.2.0.0" processorArchitecture="amd64" name="SXPC.FastHddClone" type="win32"/>
   <description>SXPC(三鈊電腦) FastHddClone (Zh-Tw)</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -55,8 +55,8 @@ fn main() {
 1 ICON "{ico}"
 1 24 "{manifest}"
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILEOS 0x00040004
 FILETYPE 0x00000001
 BEGIN
@@ -66,12 +66,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "SXPC 三鈊電腦"
       VALUE "FileDescription", "SXPC 三鈊電腦 極速硬碟對烤與磁碟整備工具"
-      VALUE "FileVersion", "0.1.0.0"
+      VALUE "FileVersion", "0.2.0.0"
       VALUE "InternalName", "SXPC-FastHddClone"
       VALUE "LegalCopyright", "Copyright (C) 2026 SXPC 三鈊電腦 (GPLv3)"
       VALUE "OriginalFilename", "SXPC-FastHddClone.exe"
       VALUE "ProductName", "SXPC(三鈊電腦) FastHddClone (Zh-Tw)"
-      VALUE "ProductVersion", "0.1.0.0"
+      VALUE "ProductVersion", "0.2.0.0"
     END
   END
   BLOCK "VarFileInfo"

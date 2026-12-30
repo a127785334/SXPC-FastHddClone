@@ -1,8 +1,10 @@
 //! MBR / GPT 分割表解析與 4K 對齊分析。
 
 pub mod alignment;
+pub mod convert;
 pub mod gpt;
 pub mod mbr;
+pub mod writer;
 
 use crate::disk::BlockDevice;
 use crate::error::CloneError;

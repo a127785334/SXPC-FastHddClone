@@ -1,10 +1,11 @@
 //! 頂部自繪品牌橫幅（硬碟雙盤對烤視覺插畫 + SXPC 三鈊電腦主軸識別 + 即時環境狀態徽章）。
 
+use super::qr_sxpc::draw_sxpc_qr_card;
 use super::theme::{
-    draw_line, draw_pill, draw_rounded_rect, draw_text_ex, fill_gradient_h, fill_rect_color, rgb,
-    scale_px, FontSet, ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, C_ACCENT_CYAN, C_ACCENT_CYAN_DIM,
-    C_ACCENT_GOLD, C_ACCENT_GOLD_DARK, C_BG_CARD, C_BORDER_SUBTLE, C_GREEN_BG, C_GREEN_OK,
-    C_TEXT_DARK, C_TEXT_PRIMARY, C_TEXT_SECONDARY,
+    draw_line, draw_rounded_rect, draw_text_ex, fill_gradient_h, fill_rect_color, rgb, scale_px,
+    FontSet, ALIGN_CENTER, ALIGN_LEFT, C_ACCENT_CYAN, C_ACCENT_CYAN_DIM, C_ACCENT_GOLD,
+    C_ACCENT_GOLD_DARK, C_BG_CARD, C_BORDER_SUBTLE, C_GREEN_BG, C_GREEN_OK, C_TEXT_DARK,
+    C_TEXT_PRIMARY, C_TEXT_SECONDARY,
 };
 use fast_hdd_clone_core::simd::CpuIsaInfo;
 use fast_hdd_clone_core::{version_badge, APP_NAME, COMPANY_CODE, COMPANY_ZH, TAGLINE};
@@ -14,7 +15,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DeleteObject, Ellipse, Polygon, SelectObject, HDC, PS_SOLID,
 };
 
-/// 繪製 92px (DPI 縮放) 頂部硬碟主題品牌橫幅。
+/// 繪製 106px (DPI 縮放) 頂部硬碟主題品牌橫幅（含 `LINE @sxpc` 二維碼與即時環境狀態徽章）。
 pub fn draw_hero_banner(
     hdc: HDC,
     width: i32,
@@ -62,14 +63,14 @@ pub fn draw_hero_banner(
     );
 
     // === 左側：程式化自繪雙硬碟對烤向量插畫 ===
-    let art_x = scale_px(18, dpi);
-    let art_y = scale_px(14, dpi);
+    let art_x = scale_px(16, dpi);
+    let art_y = scale_px(16, dpi);
     let drv_w = scale_px(50, dpi);
-    let drv_h = height - scale_px(28, dpi);
+    let drv_h = height - scale_px(32, dpi);
     draw_drive_icon(hdc, art_x, art_y, drv_w, drv_h, dpi, false);
 
     // 雙硬碟之間的青藍資料串流箭頭 (>>>)
-    let arrow_x = art_x + drv_w + scale_px(8, dpi);
+    let arrow_x = art_x + drv_w + scale_px(7, dpi);
     let arrow_mid_y = height / 2;
     for i in 0..3 {
         let cx = arrow_x + i * scale_px(8, dpi);
@@ -95,18 +96,115 @@ pub fn draw_hero_banner(
         );
     }
 
-    let dst_x = arrow_x + scale_px(28, dpi);
+    let dst_x = arrow_x + scale_px(27, dpi);
     draw_drive_icon(hdc, dst_x, art_y, drv_w, drv_h, dpi, true);
 
+    // === 右側：執行環境與相容性即時狀態徽章（先計算左緣以精準保留 QR 卡空間） ===
+    let right_pad = scale_px(16, dpi);
+    let badge_h = scale_px(23, dpi);
+    let mode_text = if is_winpe {
+        "WinPE 開機救援模式"
+    } else {
+        "Windows 桌面模式"
+    };
+    let mode_bg = if is_winpe {
+        rgb(120, 53, 15)
+    } else {
+        C_GREEN_BG
+    };
+    let mode_border = if is_winpe { C_ACCENT_GOLD } else { C_GREEN_OK };
+
+    let isa_text = if cpu_isa.has_avx2 {
+        "CPU: AVX2 加速"
+    } else {
+        "CPU: SSE2 老機相容"
+    };
+
+    let row1_y = height / 2 - scale_px(16, dpi);
+    let w_mode = scale_px(142, dpi);
+    let mode_rect = RECT {
+        left: width - right_pad - w_mode,
+        top: row1_y - badge_h / 2,
+        right: width - right_pad,
+        bottom: row1_y + badge_h / 2,
+    };
+    draw_rounded_rect(hdc, &mode_rect, badge_h, mode_bg, mode_border, 1);
+    draw_text_ex(
+        hdc,
+        mode_text,
+        &mode_rect,
+        fonts.small_bold,
+        C_TEXT_PRIMARY,
+        ALIGN_CENTER,
+    );
+
+    let row2_y = height / 2 + scale_px(16, dpi);
+    let ver = version_badge();
+    let ver_rect = RECT {
+        left: width - right_pad - scale_px(76, dpi),
+        top: row2_y - badge_h / 2,
+        right: width - right_pad,
+        bottom: row2_y + badge_h / 2,
+    };
+    draw_rounded_rect(hdc, &ver_rect, badge_h, C_BG_CARD, C_BORDER_SUBTLE, 1);
+    draw_text_ex(
+        hdc,
+        &ver,
+        &ver_rect,
+        fonts.small_bold,
+        C_ACCENT_CYAN,
+        ALIGN_CENTER,
+    );
+
+    let isa_w = scale_px(128, dpi);
+    let isa_rect = RECT {
+        left: ver_rect.left - scale_px(8, dpi) - isa_w,
+        top: row2_y - badge_h / 2,
+        right: ver_rect.left - scale_px(8, dpi),
+        bottom: row2_y + badge_h / 2,
+    };
+    draw_rounded_rect(hdc, &isa_rect, badge_h, C_BG_CARD, C_ACCENT_CYAN_DIM, 1);
+    draw_text_ex(
+        hdc,
+        isa_text,
+        &isa_rect,
+        fonts.small,
+        C_TEXT_PRIMARY,
+        ALIGN_CENTER,
+    );
+
+    // === 中右紅框區：SXPC 官方 LINE @sxpc 二維條碼卡片 ===
+    let badge_left_edge = isa_rect.left.min(mode_rect.left);
+    let qr_card_h = (height - scale_px(14, dpi)).max(scale_px(70, dpi));
+    let qr_card_w = scale_px(88, dpi);
+    let qr_right = badge_left_edge - scale_px(18, dpi);
+    let qr_left = qr_right - qr_card_w;
+    let show_qr = qr_left > dst_x + drv_w + scale_px(280, dpi);
+    if show_qr {
+        let qr_rect = RECT {
+            left: qr_left,
+            top: (height - bar_h - qr_card_h) / 2,
+            right: qr_right,
+            bottom: (height - bar_h - qr_card_h) / 2 + qr_card_h,
+        };
+        draw_sxpc_qr_card(hdc, &qr_rect, dpi, fonts);
+    }
+
     // === 中央：SXPC 三鈊電腦 品牌主軸 ===
-    let text_x = dst_x + drv_w + scale_px(22, dpi);
-    let pill_w = scale_px(64, dpi);
+    let text_x = dst_x + drv_w + scale_px(20, dpi);
+    let text_right = if show_qr {
+        qr_left - scale_px(16, dpi)
+    } else {
+        badge_left_edge - scale_px(14, dpi)
+    };
+    let pill_w = scale_px(62, dpi);
     let pill_h = scale_px(26, dpi);
+    let pill_y = height / 2 - scale_px(26, dpi);
     let pill_rect = RECT {
         left: text_x,
-        top: scale_px(19, dpi),
+        top: pill_y,
         right: text_x + pill_w,
-        bottom: scale_px(19, dpi) + pill_h,
+        bottom: pill_y + pill_h,
     };
     draw_rounded_rect(
         hdc,
@@ -127,9 +225,9 @@ pub fn draw_hero_banner(
 
     let brand_zh_rect = RECT {
         left: pill_rect.right + scale_px(10, dpi),
-        top: scale_px(14, dpi),
-        right: width - scale_px(260, dpi),
-        bottom: scale_px(48, dpi),
+        top: pill_y - scale_px(5, dpi),
+        right: text_right,
+        bottom: pill_y + pill_h + scale_px(5, dpi),
     };
     let title_text = format!("{}  {}", COMPANY_ZH, APP_NAME);
     draw_text_ex(
@@ -143,9 +241,9 @@ pub fn draw_hero_banner(
 
     let sub_rect = RECT {
         left: text_x,
-        top: scale_px(51, dpi),
-        right: width - scale_px(260, dpi),
-        bottom: scale_px(76, dpi),
+        top: pill_y + pill_h + scale_px(8, dpi),
+        right: text_right,
+        bottom: height - scale_px(12, dpi),
     };
     draw_text_ex(
         hdc,
@@ -155,94 +253,6 @@ pub fn draw_hero_banner(
         C_TEXT_SECONDARY,
         ALIGN_LEFT,
     );
-
-    // === 右側：執行環境與相容性即時狀態徽章 ===
-    let right_pad = scale_px(18, dpi);
-    let badge_h = scale_px(22, dpi);
-    let mode_text = if is_winpe {
-        "WinPE 開機救援模式"
-    } else {
-        "Windows 桌面模式"
-    };
-    let mode_bg = if is_winpe {
-        rgb(120, 53, 15)
-    } else {
-        C_GREEN_BG
-    };
-    let mode_border = if is_winpe { C_ACCENT_GOLD } else { C_GREEN_OK };
-
-    let isa_text = if cpu_isa.has_avx2 {
-        "CPU: AVX2 加速"
-    } else {
-        "CPU: SSE2 老機相容"
-    };
-
-    let row1_y = scale_px(29, dpi);
-    let w_mode = scale_px(138, dpi);
-    draw_rounded_rect(
-        hdc,
-        &RECT {
-            left: width - right_pad - w_mode,
-            top: row1_y - badge_h / 2,
-            right: width - right_pad,
-            bottom: row1_y + badge_h / 2,
-        },
-        badge_h,
-        mode_bg,
-        mode_border,
-        1,
-    );
-    draw_text_ex(
-        hdc,
-        mode_text,
-        &RECT {
-            left: width - right_pad - w_mode,
-            top: row1_y - badge_h / 2,
-            right: width - right_pad,
-            bottom: row1_y + badge_h / 2,
-        },
-        fonts.small_bold,
-        C_TEXT_PRIMARY,
-        ALIGN_CENTER,
-    );
-
-    let row2_y = scale_px(59, dpi);
-    let ver = version_badge();
-    let ver_rect = RECT {
-        left: width - right_pad - scale_px(76, dpi),
-        top: row2_y - badge_h / 2,
-        right: width - right_pad,
-        bottom: row2_y + badge_h / 2,
-    };
-    draw_rounded_rect(hdc, &ver_rect, badge_h, C_BG_CARD, C_BORDER_SUBTLE, 1);
-    draw_text_ex(
-        hdc,
-        &ver,
-        &ver_rect,
-        fonts.small_bold,
-        C_ACCENT_CYAN,
-        ALIGN_CENTER,
-    );
-
-    let isa_w = scale_px(126, dpi);
-    let isa_rect = RECT {
-        left: ver_rect.left - scale_px(8, dpi) - isa_w,
-        top: row2_y - badge_h / 2,
-        right: ver_rect.left - scale_px(8, dpi),
-        bottom: row2_y + badge_h / 2,
-    };
-    draw_rounded_rect(hdc, &isa_rect, badge_h, C_BG_CARD, C_ACCENT_CYAN_DIM, 1);
-    draw_text_ex(
-        hdc,
-        isa_text,
-        &isa_rect,
-        fonts.small,
-        C_TEXT_PRIMARY,
-        ALIGN_CENTER,
-    );
-
-    let _ = draw_pill;
-    let _ = ALIGN_RIGHT;
 }
 
 /// 繪製單顆硬碟向量外殼、磁碟盤、主軸軸承、讀寫臂與四角螺絲。

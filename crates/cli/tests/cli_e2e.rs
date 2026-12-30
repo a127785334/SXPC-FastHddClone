@@ -144,3 +144,56 @@ fn cli_version_inspect_clone_and_bench_work_end_to_end() {
     let _ = std::fs::remove_file(&src_p);
     let _ = std::fs::remove_file(&dst_p);
 }
+
+#[test]
+fn cli_m2_init_fat32_convert_and_restore() {
+    let img_p = temp_img("m2_cli");
+    let bak_p =
+        std::env::temp_dir().join(format!("sxpc_cli_m2_bak_{}.sxpcbak", std::process::id()));
+    let _ = FileBlockDevice::create_sized(&img_p, 80 * 1024 * 1024, 512).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new(cli_bin()).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "CLI 指令失敗 {:?}\nstderr={}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let s = img_p.to_str().unwrap();
+    let b = bak_p.to_str().unwrap();
+
+    let init_out = run(&["init", "--target", s, "--style", "gpt", "--yes"]);
+    assert!(init_out.contains("GPT"));
+
+    let cp_out = run(&[
+        "create-part",
+        "--target",
+        s,
+        "--kind",
+        "fat32",
+        "--label",
+        "SXPC_DATA",
+        "--format-fat32",
+        "--yes",
+    ]);
+    assert!(cp_out.contains("4K 已對齊"));
+    assert!(cp_out.contains("FAT32 格式化"));
+
+    let conv_out = run(&[
+        "convert", "--target", s, "--to", "mbr", "--backup", b, "--yes",
+    ]);
+    assert!(conv_out.contains("MBR"));
+
+    let insp_mbr = run(&["inspect", s]);
+    assert!(insp_mbr.contains("FAT32"));
+
+    let rest_out = run(&["restore-pt", "--target", s, "--backup", b, "--yes"]);
+    assert!(rest_out.contains("GPT"));
+
+    let _ = std::fs::remove_file(&img_p);
+    let _ = std::fs::remove_file(&bak_p);
+}

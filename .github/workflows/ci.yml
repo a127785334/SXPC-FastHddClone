@@ -64,7 +64,7 @@ jobs:
           if (-not $dumpbin) {
             throw "找不到 dumpbin.exe"
           }
-          $forbidden = @("VCRUNTIME140", "MSVCP140", "WEBVIEW2LOADER", "UCRTBASE_DEBUG")
+          $forbidden = @("VCRUNTIME140", "MSVCP140", "WEBVIEW2LOADER", "UCRTBASE_DEBUG", "GDIPLUS")
           foreach ($exe in @("target\release\SXPC-FastHddClone.exe", "target\release\sxpc-clone-cli.exe")) {
             Write-Host "=== 檢查 DLL 依賴: $exe ==="
             $out = & $dumpbin /dependents $exe
@@ -117,12 +117,12 @@ jobs:
           $logText = Get-Content $smokeLog -Raw -Encoding utf8
           Write-Host "=== GUI 實機啟動驗證結果 ==="
           Write-Host $logText
-          if ($logText -notmatch "window_created=true" -or $logText -notmatch "scan_completed=true" -or $logText -notmatch "brand_integrity=true" -or $logText -match "paint_count=0\b" -or $logText -notmatch "paint_count=[1-9]\d*") {
+          if ($logText -notmatch "window_created=true" -or $logText -notmatch "scan_completed=true" -or $logText -notmatch "brand_integrity=true" -or $logText -notmatch "card_decoded=1853x884" -or $logText -notmatch "qr_matrix=25x25" -or $logText -match "paint_count=0\b" -or $logText -notmatch "paint_count=[1-9]\d*") {
             throw "GUI 煙霧測試欄位未達標！"
           }
-          Write-Host "Windows GUI 實機啟動、重繪、磁碟掃描與品牌完整性驗證全數通過！"
+          Write-Host "Windows GUI 實機啟動、重繪、磁碟掃描、名片 JPEG 解碼、25x25 QR 碼與品牌完整性驗證全數通過！"
 
-      - name: Windows CLI 實機煙霧測試 (繁體中文 / SIMD / 16MiB 對烤)
+      - name: Windows CLI 實機煙霧測試 (M1 對烤 + M2 初始化/FAT32/無損轉換)
         shell: pwsh
         run: |
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -135,7 +135,6 @@ jobs:
           $bytes = New-Object byte[] (16MB)
           $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
           $rng.GetBytes($bytes)
-          # 將中間 4MB 設為全零以驗證 SIMD 偵測
           [Array]::Clear($bytes, 4MB, 4MB)
           [System.IO.File]::WriteAllBytes($src, $bytes)
 
@@ -146,6 +145,19 @@ jobs:
             throw "Windows 對烤 SHA256 不一致: $h1 != $h2"
           }
           Write-Host "Windows 16MiB 對烤 SHA256 驗證一致: $h1"
+
+          # M2 Windows 實機測試：80MiB 初始化 GPT -> 4K 建區 + FAT32 -> 無損轉 MBR -> 備份還原 GPT
+          $m2 = Join-Path $env:RUNNER_TEMP "win_m2.img"
+          $bak = Join-Path $env:RUNNER_TEMP "win_m2.sxpcbak"
+          $fs = [System.IO.File]::Create($m2)
+          $fs.SetLength(80MB)
+          $fs.Close()
+          & $cli init --target $m2 --style gpt --yes
+          & $cli create-part --target $m2 --kind fat32 --label SXPC_WIN --format-fat32 --yes
+          & $cli convert --target $m2 --to mbr --backup $bak --yes
+          & $cli inspect $m2
+          & $cli restore-pt --target $m2 --backup $bak --yes
+          Write-Host "Windows M2 初始化/4K建區/FAT32/MBR↔GPT/回溯還原全數通過！"
 
       - name: 打包與產生 SHA256SUMS
         shell: pwsh
@@ -165,6 +177,6 @@ jobs:
       - name: 上傳 Windows Release 成品
         uses: actions/upload-artifact@v4
         with:
-          name: SXPC-FastHddClone-Windows-x64-M1
+          name: SXPC-FastHddClone-Windows-x64-M2
           path: dist/
           if-no-files-found: error

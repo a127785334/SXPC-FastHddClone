@@ -6,7 +6,15 @@ use fast_hdd_clone_core::disk::{BlockDevice, DiskInfo};
 use fast_hdd_clone_core::engine::{
     clone_1to1, validate_clone_safety, BadSectorPolicy, CloneOptions, ClonePhase,
 };
-use fast_hdd_clone_core::partition::analyze_partition_table;
+use fast_hdd_clone_core::fs::{format_fat32, Fat32FormatOptions};
+use fast_hdd_clone_core::partition::convert::{
+    check_gpt_to_mbr, check_mbr_to_gpt, convert_gpt_to_mbr, convert_mbr_to_gpt,
+};
+use fast_hdd_clone_core::partition::writer::{
+    create_aligned_partition, initialize_disk, restore_partition_backup, NewPartitionKind,
+    NewPartitionSpec,
+};
+use fast_hdd_clone_core::partition::{analyze_partition_table, PartitionStyle};
 use fast_hdd_clone_core::simd::{detect_cpu_isa, is_all_zero};
 use fast_hdd_clone_core::text_zhtw::{
     format_bytes_decimal, format_bytes_human, format_duration_zh, init_console_utf8,
@@ -16,7 +24,7 @@ use fast_hdd_clone_core::{
     verify_brand_integrity, version_badge, APP_FULL_TITLE, COPYRIGHT, REPO_URL, TAGLINE,
 };
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -95,6 +103,102 @@ enum Commands {
         /// 測試緩衝區資料量 (MiB)
         #[arg(long, default_value_t = 256)]
         size_mb: usize,
+    },
+    /// [M2] 初始化未格式化磁碟為 MBR 或 GPT（會清除首尾舊簽章）
+    Init {
+        /// 目標實體磁碟或映像檔路徑
+        #[arg(long)]
+        target: String,
+        /// 目標分割表格式：mbr 或 gpt
+        #[arg(long)]
+        style: String,
+        /// 虛擬映像檔邏輯磁區大小
+        #[arg(long, default_value_t = 512)]
+        sector_size: u32,
+        /// 略過互動確認
+        #[arg(long)]
+        yes: bool,
+    },
+    /// [M2] 在未配置空間建立 1MiB / 4K 對齊分割區（可一併執行 FAT32 >32GB 格式化）
+    CreatePart {
+        /// 目標實體磁碟或映像檔路徑
+        #[arg(long)]
+        target: String,
+        /// 分割區類型：ntfs、fat32、efi、winre 或 linux
+        #[arg(long, default_value = "ntfs")]
+        kind: String,
+        /// 分割區容量 (MiB)；省略則使用最大連續未配置空間
+        #[arg(long)]
+        size_mb: Option<u64>,
+        /// 分割區名稱（GPT 支援繁體中文；FAT32 卷標會轉為 11 碼大寫英數）
+        #[arg(long, default_value = "SXPC_DATA")]
+        label: String,
+        /// 建立後立即以純 Rust FAT32 (>32GB) 引擎格式化
+        #[arg(long)]
+        format_fat32: bool,
+        /// 虛擬映像檔邏輯磁區大小
+        #[arg(long, default_value_t = 512)]
+        sector_size: u32,
+        /// 略過互動確認
+        #[arg(long)]
+        yes: bool,
+    },
+    /// [M2] 純 Rust FAT32 格式化（突破 Windows 32 GiB 限制，支援 33 MiB – 2 TiB）
+    FormatFat32 {
+        /// 目標實體磁碟或映像檔路徑
+        #[arg(long)]
+        target: String,
+        /// 起始偏移（位元組；省略則格式化第一個分割區或整顆映像檔）
+        #[arg(long)]
+        offset_bytes: Option<u64>,
+        /// 區間容量（位元組）
+        #[arg(long)]
+        size_bytes: Option<u64>,
+        /// 磁碟區標籤（最多 11 碼 ASCII）
+        #[arg(long, default_value = "SXPC_FAT32")]
+        label: String,
+        /// 虛擬映像檔邏輯磁區大小
+        #[arg(long, default_value_t = 512)]
+        sector_size: u32,
+        /// 略過互動確認
+        #[arg(long)]
+        yes: bool,
+    },
+    /// [M2] 無損 MBR ↔ GPT 分割表轉換（含轉換前安全預檢與回溯備份）
+    Convert {
+        /// 目標實體磁碟或映像檔路徑
+        #[arg(long)]
+        target: String,
+        /// 目標格式：gpt 或 mbr
+        #[arg(long)]
+        to: String,
+        /// 轉換前儲存回溯備份檔之 JSON 路徑
+        #[arg(long)]
+        backup: Option<PathBuf>,
+        /// 僅執行可行性預檢，不寫入任何磁區
+        #[arg(long)]
+        dry_run: bool,
+        /// 虛擬映像檔邏輯磁區大小
+        #[arg(long, default_value_t = 512)]
+        sector_size: u32,
+        /// 略過互動確認
+        #[arg(long)]
+        yes: bool,
+    },
+    /// [M2] 從回溯備份檔驗證雜湊並還原分割表關鍵磁區
+    RestorePt {
+        /// 目標實體磁碟或映像檔路徑
+        #[arg(long)]
+        target: String,
+        /// 回溯備份檔路徑
+        #[arg(long)]
+        backup: PathBuf,
+        /// 虛擬映像檔邏輯磁區大小
+        #[arg(long, default_value_t = 512)]
+        sector_size: u32,
+        /// 略過互動確認
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -559,6 +663,272 @@ fn is_standalone_console() -> bool {
     }
 }
 
+fn open_rw_target_checked(target: &str, sector_size: u32) -> Result<Box<dyn BlockDevice>, String> {
+    #[cfg(windows)]
+    if is_windows_raw_path(target) {
+        let target_num = parse_physical_drive_num(target);
+        let disks = fast_hdd_clone_core::disk::windows_disk::enumerate_physical_disks();
+        let info = disks
+            .into_iter()
+            .find(|d| {
+                d.device_path.eq_ignore_ascii_case(target)
+                    || (target_num.is_some() && Some(d.index) == target_num)
+            })
+            .ok_or_else(|| format!("找不到目標實體磁碟 {}", target))?;
+        let (is_winpe, _) = detect_env_info();
+        if !is_winpe && info.is_system_disk {
+            return Err(
+                "安全防護已攔截：桌面模式禁止直接修改運作中之 Windows 系統碟分割表！".to_string(),
+            );
+        }
+        let dev = fast_hdd_clone_core::disk::windows_disk::WindowsRawDisk::open_readwrite_locked(
+            target, target_num,
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(Box::new(dev));
+    }
+    let f = FileBlockDevice::open_readwrite(target, sector_size).map_err(|e| e.to_string())?;
+    Ok(Box::new(f))
+}
+
+fn confirm_destructive(target: &str, action: &str, yes: bool) -> Result<(), String> {
+    if yes {
+        return Ok(());
+    }
+    print!(
+        "⚠️ 即將對 {} 執行「{}」，確定繼續嗎？(輸入 YES)：",
+        target, action
+    );
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut ans = String::new();
+    io::stdin().read_line(&mut ans).map_err(|e| e.to_string())?;
+    if ans.trim() != "YES" {
+        return Err("使用者未確認，已安全取消作業。".to_string());
+    }
+    Ok(())
+}
+
+fn run_init(target: &str, style_str: &str, sector_size: u32, yes: bool) -> Result<(), String> {
+    let style = match style_str.to_ascii_lowercase().as_str() {
+        "mbr" => PartitionStyle::Mbr,
+        "gpt" => PartitionStyle::Gpt,
+        other => {
+            return Err(format!(
+                "不支援的分割表格式「{}」，請使用 mbr 或 gpt。",
+                other
+            ))
+        }
+    };
+    confirm_destructive(target, &format!("初始化為 {}", style.label_zh()), yes)?;
+    let dev = open_rw_target_checked(target, sector_size)?;
+    let table = initialize_disk(dev.as_ref(), style).map_err(|e| e.to_string())?;
+    print_banner();
+    println!(
+        "初始化完成！格式：{} | 簽章/GUID：{}",
+        table.style.label_zh(),
+        table.disk_signature_or_guid
+    );
+    Ok(())
+}
+
+fn run_create_part(
+    target: &str,
+    kind_str: &str,
+    size_mb: Option<u64>,
+    label: &str,
+    do_format_fat32: bool,
+    sector_size: u32,
+    yes: bool,
+) -> Result<(), String> {
+    let kind = match kind_str.to_ascii_lowercase().as_str() {
+        "ntfs" | "exfat" => NewPartitionKind::NtfsOrExfat,
+        "fat32" => NewPartitionKind::Fat32,
+        "efi" | "esp" => NewPartitionKind::EfiSystem,
+        "winre" => NewPartitionKind::WinRe,
+        "linux" => NewPartitionKind::Linux,
+        other => return Err(format!("不支援的分割區類型「{}」。", other)),
+    };
+    confirm_destructive(target, &format!("建立 4K 對齊 {} 分割區", kind_str), yes)?;
+    let dev = open_rw_target_checked(target, sector_size)?;
+    let spec = NewPartitionSpec {
+        kind,
+        label: label.to_string(),
+        start_bytes: None,
+        size_bytes: size_mb.map(|m| m.saturating_mul(1024 * 1024)),
+        bootable: matches!(kind, NewPartitionKind::EfiSystem),
+    };
+    let part = create_aligned_partition(dev.as_ref(), &spec).map_err(|e| e.to_string())?;
+    print_banner();
+    println!(
+        "已建立分割區 #{}：{} | 容量 {} | 起始 LBA {} | {}",
+        part.index,
+        part.name,
+        format_bytes_human(part.size_bytes),
+        part.start_lba,
+        part.alignment.label_zh()
+    );
+    if do_format_fat32 {
+        let rep = format_fat32(
+            dev.as_ref(),
+            part.start_bytes,
+            part.size_bytes,
+            &Fat32FormatOptions {
+                volume_label: label.to_string(),
+                cluster_size_bytes: None,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        println!(
+            "已完成 FAT32 格式化！叢集 {} B | 總叢集 {} | 資料區 4K 對齊：{} | 卷標：{}",
+            rep.layout.cluster_size_bytes,
+            rep.layout.total_clusters,
+            if rep.layout.data_is_4k_aligned {
+                "是"
+            } else {
+                "否"
+            },
+            rep.volume_label_ascii
+        );
+    }
+    Ok(())
+}
+
+fn run_format_fat32(
+    target: &str,
+    offset_bytes: Option<u64>,
+    size_bytes: Option<u64>,
+    label: &str,
+    sector_size: u32,
+    yes: bool,
+) -> Result<(), String> {
+    confirm_destructive(target, "FAT32 快速格式化", yes)?;
+    let dev = open_rw_target_checked(target, sector_size)?;
+    let (start, size) = match (offset_bytes, size_bytes) {
+        (Some(s), Some(sz)) => (s, sz),
+        _ => {
+            let table = analyze_partition_table(dev.as_ref()).map_err(|e| e.to_string())?;
+            if let Some(p) = table.partitions.first() {
+                (p.start_bytes, p.size_bytes)
+            } else {
+                (0, dev.size_bytes())
+            }
+        }
+    };
+    let rep = format_fat32(
+        dev.as_ref(),
+        start,
+        size,
+        &Fat32FormatOptions {
+            volume_label: label.to_string(),
+            cluster_size_bytes: None,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    print_banner();
+    println!(
+        "FAT32 格式化完成！區間 {} ({}) | 叢集 {} B | 總叢集 {} | 資料區 4K 對齊：{} | 卷標：{}",
+        start,
+        format_bytes_human(size),
+        rep.layout.cluster_size_bytes,
+        rep.layout.total_clusters,
+        if rep.layout.data_is_4k_aligned {
+            "是"
+        } else {
+            "否"
+        },
+        rep.volume_label_ascii
+    );
+    Ok(())
+}
+
+fn run_convert(
+    target: &str,
+    to_str: &str,
+    backup: Option<&Path>,
+    dry_run: bool,
+    sector_size: u32,
+    yes: bool,
+) -> Result<(), String> {
+    let to_gpt = match to_str.to_ascii_lowercase().as_str() {
+        "gpt" => true,
+        "mbr" => false,
+        other => {
+            return Err(format!(
+                "不支援的目標格式「{}」，請使用 gpt 或 mbr。",
+                other
+            ))
+        }
+    };
+
+    if dry_run {
+        let dev = open_inspect_device(target, sector_size)?;
+        let rep = if to_gpt {
+            check_mbr_to_gpt(dev.as_ref()).map_err(|e| e.to_string())?
+        } else {
+            check_gpt_to_mbr(dev.as_ref()).map_err(|e| e.to_string())?
+        };
+        print_banner();
+        println!(
+            "預檢結果：{} → {} | 可無損轉換：{}",
+            rep.from.label_zh(),
+            rep.to.label_zh(),
+            if rep.eligible { "是 ✓" } else { "否 ✗" }
+        );
+        for b in &rep.blocking_reasons {
+            println!("  [阻礙] {}", b);
+        }
+        for w in &rep.warnings {
+            println!("  [警示] {}", w);
+        }
+        return if rep.eligible {
+            Ok(())
+        } else {
+            Err("未通過無損轉換預檢。".to_string())
+        };
+    }
+
+    confirm_destructive(
+        target,
+        if to_gpt {
+            "無損轉換 MBR → GPT"
+        } else {
+            "無損轉換 GPT → MBR"
+        },
+        yes,
+    )?;
+    let dev = open_rw_target_checked(target, sector_size)?;
+    let (updated, saved_path) = if to_gpt {
+        convert_mbr_to_gpt(dev.as_ref(), backup).map_err(|e| e.to_string())?
+    } else {
+        convert_gpt_to_mbr(dev.as_ref(), backup).map_err(|e| e.to_string())?
+    };
+    print_banner();
+    println!(
+        "無損轉換完成！目前格式：{} | 保留分割區數：{} | 簽章/GUID：{}",
+        updated.style.label_zh(),
+        updated.partitions.len(),
+        updated.disk_signature_or_guid
+    );
+    if let Some(p) = saved_path {
+        println!("已儲存回溯備份：{}", p.display());
+    }
+    Ok(())
+}
+
+fn run_restore_pt(target: &str, backup: &Path, sector_size: u32, yes: bool) -> Result<(), String> {
+    confirm_destructive(target, "由回溯備份還原分割表", yes)?;
+    let dev = open_rw_target_checked(target, sector_size)?;
+    let table = restore_partition_backup(dev.as_ref(), backup).map_err(|e| e.to_string())?;
+    print_banner();
+    println!(
+        "分割表還原完成！格式：{} | 分割區數：{} | 簽章/GUID：{}",
+        table.style.label_zh(),
+        table.partitions.len(),
+        table.disk_signature_or_guid
+    );
+    Ok(())
+}
+
 fn print_no_arg_guide() {
     print_banner();
     println!("這是命令列引擎工具 (CLI)。常用指令：");
@@ -566,6 +936,11 @@ fn print_no_arg_guide() {
     println!("  sxpc-clone-cli list                 列出本機實體磁碟與 4K 對齊狀態");
     println!("  sxpc-clone-cli inspect <裝置路徑>   檢視 MBR / GPT 分割表細節");
     println!("  sxpc-clone-cli clone --source ... --target ... [--verify]");
+    println!("  sxpc-clone-cli init --target ... --style <mbr|gpt>");
+    println!("  sxpc-clone-cli create-part --target ... --kind fat32 --format-fat32");
+    println!("  sxpc-clone-cli format-fat32 --target ... --label SXPC_FAT32");
+    println!("  sxpc-clone-cli convert --target ... --to <gpt|mbr> [--backup ...]");
+    println!("  sxpc-clone-cli restore-pt --target ... --backup ...");
     println!("  sxpc-clone-cli bench-zero           壓測 SIMD 全零偵測吞吐量");
     println!();
     println!("提示：若要使用圖形介面，請直接執行 SXPC-FastHddClone.exe");
@@ -618,6 +993,51 @@ fn main() -> ExitCode {
             json,
         ),
         Commands::BenchZero { size_mb } => run_bench_zero(size_mb),
+        Commands::Init {
+            target,
+            style,
+            sector_size,
+            yes,
+        } => run_init(&target, &style, sector_size, yes),
+        Commands::CreatePart {
+            target,
+            kind,
+            size_mb,
+            label,
+            format_fat32,
+            sector_size,
+            yes,
+        } => run_create_part(
+            &target,
+            &kind,
+            size_mb,
+            &label,
+            format_fat32,
+            sector_size,
+            yes,
+        ),
+        Commands::FormatFat32 {
+            target,
+            offset_bytes,
+            size_bytes,
+            label,
+            sector_size,
+            yes,
+        } => run_format_fat32(&target, offset_bytes, size_bytes, &label, sector_size, yes),
+        Commands::Convert {
+            target,
+            to,
+            backup,
+            dry_run,
+            sector_size,
+            yes,
+        } => run_convert(&target, &to, backup.as_deref(), dry_run, sector_size, yes),
+        Commands::RestorePt {
+            target,
+            backup,
+            sector_size,
+            yes,
+        } => run_restore_pt(&target, &backup, sector_size, yes),
     };
 
     match res {
