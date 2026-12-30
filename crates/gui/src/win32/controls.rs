@@ -91,7 +91,7 @@ pub fn draw_bottom_panel(
         ALIGN_LEFT,
     );
 
-    let row2_y = rect.top + scale_px(44, dpi);
+    let row2_y = rect.top + scale_px(42, dpi);
     draw_text_ex(
         hdc,
         "目標硬碟 (Target):",
@@ -106,8 +106,23 @@ pub fn draw_bottom_panel(
         ALIGN_LEFT,
     );
 
+    let row3_y = rect.top + scale_px(74, dpi);
+    draw_text_ex(
+        hdc,
+        "對烤模式 (Mode):",
+        &RECT {
+            left: rect.left + pad,
+            top: row3_y,
+            right: rect.left + pad + scale_px(130, dpi),
+            bottom: row3_y + label_h,
+        },
+        fonts.body_bold,
+        rgb(167, 139, 250),
+        ALIGN_LEFT,
+    );
+
     // 自繪雙層高對比進度條
-    let bar_top = rect.top + scale_px(110, dpi);
+    let bar_top = rect.top + scale_px(142, dpi);
     let bar_h = scale_px(26, dpi);
     let bar_r = RECT {
         left: rect.left + pad,
@@ -165,7 +180,7 @@ pub fn draw_bottom_panel(
 
     // 速度與剩餘時間遙測列
     let tel_top = bar_r.bottom + scale_px(6, dpi);
-    let tel_h = scale_px(22, dpi);
+    let tel_h = scale_px(21, dpi);
     let eta_str = progress
         .eta_seconds
         .map(format_duration_zh)
@@ -180,7 +195,7 @@ pub fn draw_bottom_panel(
         &RECT {
             left: rect.left + pad,
             top: tel_top,
-            right: rect.right - pad - scale_px(210, dpi),
+            right: rect.right - pad - scale_px(300, dpi),
             bottom: tel_top + tel_h,
         },
         fonts.small,
@@ -211,9 +226,9 @@ pub fn draw_bottom_panel(
 
     draw_text_ex(
         hdc,
-        "M3: 智慧大烤小/小烤大 · M4: VSS 熱克隆",
+        "M4 預告: Windows VSS 熱克隆 · 離線無損 4K 平移",
         &RECT {
-            left: rect.right - pad - scale_px(260, dpi),
+            left: rect.right - pad - scale_px(330, dpi),
             top: tel_top,
             right: rect.right - pad,
             bottom: tel_top + tel_h,

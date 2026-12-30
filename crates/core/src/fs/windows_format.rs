@@ -169,7 +169,7 @@ fn call_fmifs_format_ex(
         if hmod.is_null() {
             return Err(CloneError::Unsupported("系統缺少 fmifs.dll".to_string()));
         }
-        let Some(proc) = GetProcAddress(hmod, b"FormatEx\0".as_ptr()) else {
+        let Some(proc) = GetProcAddress(hmod, c"FormatEx".as_ptr() as *const u8) else {
             return Err(CloneError::Unsupported(
                 "fmifs.dll 未匯出 FormatEx".to_string(),
             ));

@@ -630,9 +630,9 @@ impl BlockDevice for WindowsRawDisk {
             return Ok(0);
         }
         let align = self.logical_sector_size.max(512) as usize;
-        let ptr_aligned = (buf.as_ptr() as usize) % align == 0;
-        let off_aligned = (offset % align as u64) == 0;
-        let len_aligned = (buf.len() % align) == 0;
+        let ptr_aligned = (buf.as_ptr() as usize).is_multiple_of(align);
+        let off_aligned = offset.is_multiple_of(align as u64);
+        let len_aligned = buf.len().is_multiple_of(align);
 
         if ptr_aligned && off_aligned && len_aligned {
             return self.read_raw_aligned(offset, buf);
@@ -669,9 +669,9 @@ impl BlockDevice for WindowsRawDisk {
             return Ok(0);
         }
         let align = self.logical_sector_size.max(512) as usize;
-        let ptr_aligned = (buf.as_ptr() as usize) % align == 0;
-        let off_aligned = (offset % align as u64) == 0;
-        let len_aligned = (buf.len() % align) == 0;
+        let ptr_aligned = (buf.as_ptr() as usize).is_multiple_of(align);
+        let off_aligned = offset.is_multiple_of(align as u64);
+        let len_aligned = buf.len().is_multiple_of(align);
 
         if ptr_aligned && off_aligned && len_aligned {
             return self.write_raw_aligned(offset, buf);

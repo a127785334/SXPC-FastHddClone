@@ -592,7 +592,7 @@ pub fn create_aligned_partition(
         })
 }
 
-fn read_existing_gpt_entry_specs(
+pub(crate) fn read_existing_gpt_entry_specs(
     dev: &dyn BlockDevice,
     sector_size: u64,
 ) -> Result<Vec<GptEntrySpec>, CloneError> {

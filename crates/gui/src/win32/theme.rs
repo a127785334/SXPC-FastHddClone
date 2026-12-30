@@ -49,7 +49,7 @@ pub fn get_window_dpi(hwnd: HWND) -> u32 {
         let user32 = to_utf16_null("user32.dll");
         let hmod = GetModuleHandleW(user32.as_ptr());
         if !hmod.is_null() {
-            let proc = GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr());
+            let proc = GetProcAddress(hmod, c"GetDpiForWindow".as_ptr() as *const u8);
             if let Some(f) = proc {
                 let func: GetDpiForWindowFn = std::mem::transmute(f);
                 let dpi = func(hwnd);
@@ -84,7 +84,7 @@ pub fn disable_visual_theme(hwnd: HWND) {
             hmod = LoadLibraryW(dll.as_ptr());
         }
         if !hmod.is_null() {
-            if let Some(proc) = GetProcAddress(hmod, b"SetWindowTheme\0".as_ptr()) {
+            if let Some(proc) = GetProcAddress(hmod, c"SetWindowTheme".as_ptr() as *const u8) {
                 let func: SetWindowThemeFn = std::mem::transmute(proc);
                 let empty = to_utf16_null("");
                 func(hwnd, empty.as_ptr(), empty.as_ptr());
@@ -150,7 +150,7 @@ impl FontSet {
             body_bold: create_zhtw_font(scale_px(13, dpi), FW_BOLD as i32, true),
             small: create_zhtw_font(scale_px(11, dpi), FW_NORMAL as i32, true),
             small_bold: create_zhtw_font(scale_px(11, dpi), FW_BOLD as i32, true),
-            badge: create_zhtw_font(scale_px(11, dpi), FW_SEMIBOLD as i32, false),
+            badge: create_zhtw_font(scale_px(13, dpi), FW_NORMAL as i32, true),
         }
     }
 }

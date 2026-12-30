@@ -380,7 +380,7 @@ fn draw_concentric_arc_deco(hdc: HDC, cx: i32, cy: i32, dpi: u32) {
         let pen = CreatePen(PS_SOLID, 1, rgb(32, 49, 82));
         let old_p = SelectObject(hdc, pen);
         let null_brush = windows_sys::Win32::Graphics::Gdi::GetStockObject(
-            windows_sys::Win32::Graphics::Gdi::NULL_BRUSH as i32,
+            windows_sys::Win32::Graphics::Gdi::NULL_BRUSH,
         );
         let old_b = SelectObject(hdc, null_brush);
         for rad in [45, 72, 100, 128] {

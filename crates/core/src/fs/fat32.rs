@@ -358,3 +358,116 @@ pub fn format_fat32(
         label_was_sanitized,
     })
 }
+
+/// FAT32 分割區實際已使用空間與有效資料區間分析結果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Fat32UsageInfo {
+    pub bytes_per_sector: u32,
+    pub cluster_size: u64,
+    pub total_clusters: u32,
+    pub used_clusters: u32,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub data_start_bytes: u64,
+    pub last_used_byte_end: u64,
+    pub used_extents: Vec<super::ntfs::ByteRange>,
+}
+
+/// 唯讀掃描 FAT32 FAT1 配置表，取得已使用空間與合併後的有效資料區間。
+pub fn analyze_fat32_partition(
+    dev: &dyn BlockDevice,
+    part_start_bytes: u64,
+    part_size_bytes: u64,
+) -> Result<Fat32UsageInfo, CloneError> {
+    let lss = dev.logical_sector_size().max(512) as usize;
+    let mut boot = vec![0u8; lss.max(512)];
+    dev.read_at(part_start_bytes, &mut boot)?;
+    if &boot[82..90] != b"FAT32   " || boot[510] != 0x55 || boot[511] != 0xAA {
+        return Err(CloneError::PartitionTableError(
+            "分割區並非有效 FAT32 檔案系統。".to_string(),
+        ));
+    }
+
+    let bps = u16::from_le_bytes([boot[11], boot[12]]) as u64;
+    let spc = boot[13] as u64;
+    let reserved = u16::from_le_bytes([boot[14], boot[15]]) as u64;
+    let num_fats = boot[16] as u64;
+    let total_sectors = u32::from_le_bytes(boot[32..36].try_into().unwrap()) as u64;
+    let fat_size = u32::from_le_bytes(boot[36..40].try_into().unwrap()) as u64;
+    if bps == 0 || spc == 0 || num_fats == 0 || fat_size == 0 {
+        return Err(CloneError::PartitionTableError(
+            "FAT32 BPB 參數無效。".to_string(),
+        ));
+    }
+
+    let cluster_size = bps * spc;
+    let data_start_sector = reserved + num_fats * fat_size;
+    let data_start_bytes = data_start_sector * bps;
+    let data_sectors = total_sectors.saturating_sub(data_start_sector);
+    let total_clusters = (data_sectors / spc).min(FAT32_MAX_CLUSTERS as u64) as u32;
+
+    let fat1_off = part_start_bytes + reserved * bps;
+    let fat_read_len = ((total_clusters as u64 + 2) * 4)
+        .min(fat_size * bps)
+        .min(64 * 1024 * 1024) as usize;
+    let mut fat = vec![0u8; fat_read_len];
+    dev.read_at(fat1_off, &mut fat)?;
+
+    let mut raw_ranges = vec![super::ntfs::ByteRange {
+        offset: 0,
+        len: data_start_bytes.min(part_size_bytes),
+    }];
+    let mut used_clusters = 0u32;
+    let mut last_used_cluster = 2u32;
+    let mut run_start: Option<u32> = None;
+
+    for cluster in 2..(total_clusters + 2) {
+        let entry_off = (cluster as usize) * 4;
+        if entry_off + 4 > fat.len() {
+            break;
+        }
+        let val = u32::from_le_bytes([
+            fat[entry_off],
+            fat[entry_off + 1],
+            fat[entry_off + 2],
+            fat[entry_off + 3],
+        ]) & 0x0FFF_FFFF;
+        if val != 0 {
+            used_clusters += 1;
+            last_used_cluster = cluster;
+            if run_start.is_none() {
+                run_start = Some(cluster);
+            }
+        } else if let Some(s) = run_start.take() {
+            raw_ranges.push(super::ntfs::ByteRange {
+                offset: data_start_bytes + ((s - 2) as u64) * cluster_size,
+                len: ((cluster - s) as u64) * cluster_size,
+            });
+        }
+    }
+    if let Some(s) = run_start.take() {
+        raw_ranges.push(super::ntfs::ByteRange {
+            offset: data_start_bytes + ((s - 2) as u64) * cluster_size,
+            len: ((total_clusters + 2 - s) as u64) * cluster_size,
+        });
+    }
+
+    let coalesced =
+        super::ntfs::coalesce_byte_ranges(raw_ranges, super::ntfs::DEFAULT_COALESCE_GAP_BYTES);
+    let last_used_byte_end = (data_start_bytes
+        + ((last_used_cluster.saturating_sub(1)) as u64) * cluster_size)
+        .min(part_size_bytes);
+    let used_bytes = data_start_bytes.saturating_add((used_clusters as u64) * cluster_size);
+
+    Ok(Fat32UsageInfo {
+        bytes_per_sector: bps as u32,
+        cluster_size,
+        total_clusters,
+        used_clusters,
+        total_bytes: total_sectors.saturating_mul(bps).min(part_size_bytes),
+        used_bytes,
+        data_start_bytes,
+        last_used_byte_end,
+        used_extents: coalesced,
+    })
+}

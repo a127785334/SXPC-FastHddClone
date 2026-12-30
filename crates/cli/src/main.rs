@@ -4,9 +4,10 @@ use clap::{Parser, Subcommand};
 use fast_hdd_clone_core::disk::file_device::FileBlockDevice;
 use fast_hdd_clone_core::disk::{BlockDevice, DiskInfo};
 use fast_hdd_clone_core::engine::{
-    clone_1to1, validate_clone_safety, BadSectorPolicy, CloneOptions, ClonePhase,
+    clone_1to1, execute_smart_clone, plan_smart_clone, validate_clone_safety, BadSectorPolicy,
+    CloneOptions, ClonePhase, SmartCloneMode, SmartCloneOptions,
 };
-use fast_hdd_clone_core::fs::{format_fat32, Fat32FormatOptions};
+use fast_hdd_clone_core::fs::{analyze_disk_usage, format_fat32, Fat32FormatOptions};
 use fast_hdd_clone_core::partition::convert::{
     check_gpt_to_mbr, check_mbr_to_gpt, convert_gpt_to_mbr, convert_mbr_to_gpt,
 };
@@ -199,6 +200,53 @@ enum Commands {
         /// 略過互動確認
         #[arg(long)]
         yes: bool,
+    },
+    /// [M3] 唯讀分析磁碟各分割區檔案系統（NTFS $Bitmap / FAT32）已用空間與尾端邊界
+    AnalyzeUsage {
+        /// 目標實體磁碟或映像檔路徑
+        path: String,
+        /// 虛擬映像檔邏輯磁區大小
+        #[arg(long, default_value_t = 512)]
+        sector_size: u32,
+        /// 輸出 JSON 格式
+        #[arg(long)]
+        json: bool,
+    },
+    /// [M3] 智慧克隆（小烤大跳過空白+後移 WinRE 擴展 / 大烤小嚴格驗證已用與尾端邊界後縮容）
+    SmartClone {
+        /// 來源硬碟裝置路徑或虛擬映像檔路徑
+        #[arg(long)]
+        source: String,
+        /// 目標硬碟裝置路徑或虛擬映像檔路徑
+        #[arg(long)]
+        target: String,
+        /// 模式：auto、small-to-large 或 large-to-small
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        /// 目標容量不足或小於來源映像時，新建虛擬目標映像大小 (MiB)
+        #[arg(long)]
+        target_size_mb: Option<u64>,
+        /// 保留來源 Disk GUID / MBR 簽章（預設會自動重配防衝突）
+        #[arg(long)]
+        keep_guid: bool,
+        /// 不將尾端 WinRE 分割區平移至目標碟尾端
+        #[arg(long)]
+        no_move_winre: bool,
+        /// 遇壞軌時降級單磁區重試並跳過補零
+        #[arg(long)]
+        skip_bad_sectors: bool,
+        /// 僅輸出前置規劃評估，不寫入任何資料
+        #[arg(long)]
+        dry_run: bool,
+        /// 虛擬映像檔邏輯磁區大小
+        #[arg(long, default_value_t = 512)]
+        sector_size: u32,
+        /// 略過互動確認
+        #[arg(long)]
+        yes: bool,
+        /// 輸出 JSON 格式報告
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -929,13 +977,302 @@ fn run_restore_pt(target: &str, backup: &Path, sector_size: u32, yes: bool) -> R
     Ok(())
 }
 
+fn run_analyze_usage(path: &str, sector_size: u32, json: bool) -> Result<(), String> {
+    let dev = open_inspect_device(path, sector_size)?;
+    let report = analyze_disk_usage(dev.as_ref()).map_err(|e| e.to_string())?;
+    if json {
+        let s = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{}", s);
+        return Ok(());
+    }
+
+    print_banner();
+    println!("裝置路徑：{}", path);
+    println!(
+        "總容量：{} | 分割表：{} | 估計已用總量：{} | 建議最小目標容量：{}",
+        format_bytes_human(report.disk_size_bytes),
+        report.style.label_zh(),
+        format_bytes_human(report.total_used_bytes),
+        format_bytes_human(report.min_target_bytes_estimate)
+    );
+    println!();
+    if report.partitions.is_empty() {
+        println!("（未發現任何可用分割區）");
+        return Ok(());
+    }
+    println!(
+        "{} {} {} {} {} {} 可縮容",
+        pad_right_display_width("#", 4),
+        pad_right_display_width("名稱", 18),
+        pad_right_display_width("檔案系統", 12),
+        pad_right_display_width("分割區大小", 12),
+        pad_right_display_width("實際已用", 12),
+        pad_right_display_width("尾端邊界", 12),
+    );
+    println!("{}", "-".repeat(92));
+    for rep in &report.partitions {
+        let used_s = rep
+            .used_bytes
+            .map(format_bytes_human)
+            .unwrap_or_else(|| "未知/全拷".to_string());
+        let tail_s = rep
+            .last_used_byte_end
+            .map(format_bytes_human)
+            .unwrap_or_else(|| "--".to_string());
+        println!(
+            "{} {} {} {} {} {} {}",
+            pad_right_display_width(&rep.partition.index.to_string(), 4),
+            pad_right_display_width(&truncate_display_width(&rep.partition.name, 17), 18),
+            pad_right_display_width(rep.fs_kind.label_zh(), 12),
+            pad_right_display_width(&format_bytes_human(rep.partition.size_bytes), 12),
+            pad_right_display_width(&used_s, 12),
+            pad_right_display_width(&tail_s, 12),
+            if rep.shrinkable_directly {
+                "是 ✓"
+            } else {
+                "否"
+            }
+        );
+        println!("    └─ {}", rep.note);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_smart_clone(
+    source: &str,
+    target: &str,
+    mode_str: &str,
+    target_size_mb: Option<u64>,
+    keep_guid: bool,
+    no_move_winre: bool,
+    skip_bad_sectors: bool,
+    dry_run: bool,
+    sector_size: u32,
+    yes: bool,
+    json: bool,
+) -> Result<(), String> {
+    let mode = match mode_str.to_ascii_lowercase().as_str() {
+        "auto" => SmartCloneMode::Auto,
+        "small-to-large" | "s2l" => SmartCloneMode::SmallToLarge,
+        "large-to-small" | "l2s" => SmartCloneMode::LargeToSmall,
+        other => {
+            return Err(format!(
+                "不支援的智慧克隆模式「{}」，請使用 auto、small-to-large 或 large-to-small。",
+                other
+            ))
+        }
+    };
+
+    let (is_winpe, _) = detect_env_info();
+    let (src_info, src_dev) = open_source_for_clone(source, sector_size)?;
+    let hint_size = target_size_mb
+        .map(|m| m.saturating_mul(1024 * 1024))
+        .unwrap_or_else(|| src_dev.size_bytes());
+
+    let opts = SmartCloneOptions {
+        mode,
+        relocate_trailing_winre: !no_move_winre,
+        regenerate_target_disk_guid: !keep_guid,
+        chunk_size: 4 * 1024 * 1024,
+        bad_sector_policy: if skip_bad_sectors {
+            BadSectorPolicy::SkipAndZero { max_retries: 2 }
+        } else {
+            BadSectorPolicy::Abort
+        },
+        repair_windows_boot: false,
+    };
+
+    if dry_run {
+        let dst_size = {
+            let p = Path::new(target);
+            if p.exists() {
+                open_inspect_device(target, sector_size)?.size_bytes()
+            } else {
+                hint_size
+            }
+        };
+        let plan = plan_smart_clone(src_dev.as_ref(), dst_size, sector_size, &opts)
+            .map_err(|e| e.to_string())?;
+        if json {
+            let s = serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?;
+            println!("{}", s);
+        } else {
+            print_banner();
+            println!(
+                "智慧克隆預檢：{} | 可行性：{}",
+                plan.effective_mode.label_zh(),
+                if plan.eligible {
+                    "通過 ✓"
+                } else {
+                    "阻擋 ✗"
+                }
+            );
+            println!(
+                "來源：{} → 目標：{} | 預計寫入：{} | 預計跳過空白：{}",
+                format_bytes_human(plan.source_size),
+                format_bytes_human(plan.target_size),
+                format_bytes_human(plan.estimated_copy_bytes),
+                format_bytes_human(plan.estimated_skip_bytes)
+            );
+            for t in &plan.transfers {
+                println!(
+                    "  • #{} {}：{} → {} (@{}B) [{}]",
+                    t.source.index,
+                    t.source.name,
+                    format_bytes_human(t.source.size_bytes),
+                    format_bytes_human(t.dst_size_bytes),
+                    t.dst_start_bytes,
+                    t.action_label
+                );
+            }
+            for w in &plan.warnings {
+                println!("  [警示] {}", w);
+            }
+            for b in &plan.blocking_reasons {
+                println!("  [阻礙] {}", b);
+            }
+        }
+        return if plan.eligible {
+            Ok(())
+        } else {
+            Err("未通過智慧克隆安全預檢。".to_string())
+        };
+    }
+
+    let (dst_info, dst_dev) = open_target_for_clone(target, sector_size, hint_size)?;
+    validate_clone_safety(&src_info, &dst_info, is_winpe, true).map_err(|e| e.to_string())?;
+
+    let plan = plan_smart_clone(
+        src_dev.as_ref(),
+        dst_dev.size_bytes(),
+        dst_dev.logical_sector_size(),
+        &opts,
+    )
+    .map_err(|e| e.to_string())?;
+    if !plan.eligible {
+        return Err(format!(
+            "智慧克隆安全攔截：\n{}",
+            plan.blocking_reasons.join("\n")
+        ));
+    }
+
+    if !json {
+        print_banner();
+        println!("模式：{}", plan.effective_mode.label_zh());
+        println!(
+            "來源：{} ({}) → 目標：{} ({})",
+            src_info.model,
+            format_bytes_human(src_info.size_bytes),
+            dst_info.model,
+            format_bytes_human(dst_info.size_bytes)
+        );
+        for t in &plan.transfers {
+            println!(
+                "  • #{} {}：{} → {} [{}]",
+                t.source.index,
+                t.source.name,
+                format_bytes_human(t.source.size_bytes),
+                format_bytes_human(t.dst_size_bytes),
+                t.action_label
+            );
+        }
+        for w in &plan.warnings {
+            println!("  [警示] {}", w);
+        }
+        println!();
+    }
+
+    confirm_destructive(target, plan.effective_mode.label_zh(), yes)?;
+
+    let dst_lss = dst_dev.logical_sector_size().max(512) as u64;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let report = execute_smart_clone(src_dev, Arc::clone(&dst_dev), &opts, cancel, |p| {
+        if json {
+            return;
+        }
+        let pct = if p.total_bytes > 0 {
+            (p.bytes_processed as f64 / p.total_bytes as f64) * 100.0
+        } else {
+            100.0
+        };
+        let eta = p
+            .eta_seconds
+            .map(format_duration_zh)
+            .unwrap_or_else(|| "--:--".to_string());
+        print!(
+            "\r[{}] {:5.1}% | {} | 速度 {:.1} MB/s | 剩餘 {} | 跳過空白 {}   ",
+            p.phase.label_zh(),
+            pct,
+            truncate_display_width(&p.current_partition, 26),
+            p.average_speed_mbps,
+            eta,
+            format_bytes_human(p.free_bytes_skipped)
+        );
+        let _ = io::stdout().flush();
+    })
+    .map_err(|e| e.to_string())?;
+    drop(dst_dev);
+
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut extend_notes: Vec<String> = Vec::new();
+    #[cfg(windows)]
+    if is_windows_raw_path(target) {
+        if let Some(dno) = parse_physical_drive_num(target) {
+            for &(p_start, p_size) in &report.expanded_ntfs_partitions {
+                let new_secs = (p_size / dst_lss).saturating_sub(1);
+                match fast_hdd_clone_core::engine::windows_boot::extend_ntfs_volume_windows(
+                    dno, p_start, new_secs,
+                ) {
+                    Ok(msg) => extend_notes.push(msg),
+                    Err(e) => extend_notes.push(format!(
+                        "提醒：分割區邊界已擴展且原 NTFS 結構完整保留，但線上延伸回傳「{}」（可於磁碟管理或 diskpart 執行 extend filesystem 完成）。",
+                        e
+                    )),
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = dst_lss;
+
+    if json {
+        let s = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{}", s);
+    } else {
+        println!("\n");
+        println!(
+            "智慧克隆完成！模式：{} | 耗時：{:.2} 秒 | 平均速度：{:.1} MB/s",
+            report.effective_mode.label_zh(),
+            report.elapsed_secs,
+            report.avg_speed_mbps
+        );
+        println!(
+            "實際寫入：{} | 跳過空白：{} | 壞軌：{}",
+            format_bytes_human(report.bytes_written),
+            format_bytes_human(report.free_bytes_skipped),
+            report.bad_sectors.len()
+        );
+        println!("目標磁碟新簽章 / GUID：{}", report.target_disk_id);
+        for note in &extend_notes {
+            println!("{}", note);
+        }
+        if extend_notes.is_empty() && !report.expanded_ntfs_partitions.is_empty() {
+            println!("提示：GPT/MBR 分割區邊界已擴展並保留原 NTFS 檔案系統結構一致；Windows 端可自動呼叫 FSCTL_EXTEND_VOLUME，或於磁碟管理 / diskpart 執行 extend filesystem 完成延伸。");
+        }
+    }
+    Ok(())
+}
+
 fn print_no_arg_guide() {
     print_banner();
     println!("這是命令列引擎工具 (CLI)。常用指令：");
     println!("  sxpc-clone-cli version              顯示版本與 CPU 指令集狀態");
     println!("  sxpc-clone-cli list                 列出本機實體磁碟與 4K 對齊狀態");
     println!("  sxpc-clone-cli inspect <裝置路徑>   檢視 MBR / GPT 分割表細節");
+    println!("  sxpc-clone-cli analyze-usage <路徑> 分析 NTFS $Bitmap / FAT32 已用空間與尾端邊界");
     println!("  sxpc-clone-cli clone --source ... --target ... [--verify]");
+    println!("  sxpc-clone-cli smart-clone --source ... --target ... [--mode auto|small-to-large|large-to-small]");
     println!("  sxpc-clone-cli init --target ... --style <mbr|gpt>");
     println!("  sxpc-clone-cli create-part --target ... --kind fat32 --format-fat32");
     println!("  sxpc-clone-cli format-fat32 --target ... --label SXPC_FAT32");
@@ -1038,6 +1375,36 @@ fn main() -> ExitCode {
             sector_size,
             yes,
         } => run_restore_pt(&target, &backup, sector_size, yes),
+        Commands::AnalyzeUsage {
+            path,
+            sector_size,
+            json,
+        } => run_analyze_usage(&path, sector_size, json),
+        Commands::SmartClone {
+            source,
+            target,
+            mode,
+            target_size_mb,
+            keep_guid,
+            no_move_winre,
+            skip_bad_sectors,
+            dry_run,
+            sector_size,
+            yes,
+            json,
+        } => run_smart_clone(
+            &source,
+            &target,
+            &mode,
+            target_size_mb,
+            keep_guid,
+            no_move_winre,
+            skip_bad_sectors,
+            dry_run,
+            sector_size,
+            yes,
+            json,
+        ),
     };
 
     match res {

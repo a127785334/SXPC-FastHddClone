@@ -18,7 +18,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 
 /// 每張磁碟卡片在 96 DPI 下的高度與間距。
-pub const CARD_HEIGHT_BASE: i32 = 88;
+pub const CARD_HEIGHT_BASE: i32 = 92;
 pub const CARD_GAP_BASE: i32 = 10;
 
 /// 繪製可捲動的磁碟清單與分割區條狀視覺圖。
@@ -188,11 +188,11 @@ fn draw_disk_card(
     let inner_l = card.left + scale_px(12, dpi);
     let inner_r = card.right - scale_px(12, dpi);
     let header_y = card.top + scale_px(6, dpi);
-    let header_h = scale_px(24, dpi);
+    let header_h = scale_px(26, dpi);
 
     // 左側：磁碟編號與角色標籤
     let mut x = inner_l;
-    let id_w = scale_px(66, dpi);
+    let id_w = scale_px(68, dpi);
     let id_r = RECT {
         left: x,
         top: header_y,
@@ -219,12 +219,12 @@ fn draw_disk_card(
 
     // 來源 / 目標標章
     if is_src {
-        let bw_s = scale_px(44, dpi);
+        let bw_s = scale_px(48, dpi);
         let r = RECT {
             left: x,
-            top: header_y + scale_px(2, dpi),
+            top: header_y + scale_px(1, dpi),
             right: x + bw_s,
-            bottom: header_y + header_h - scale_px(2, dpi),
+            bottom: header_y + header_h - scale_px(1, dpi),
         };
         draw_rounded_rect(
             hdc,
@@ -234,40 +234,33 @@ fn draw_disk_card(
             C_ACCENT_CYAN,
             1,
         );
-        draw_text_ex(
-            hdc,
-            "來源",
-            &r,
-            fonts.small_bold,
-            C_TEXT_PRIMARY,
-            ALIGN_CENTER,
-        );
+        draw_text_ex(hdc, "來源", &r, fonts.badge, C_TEXT_PRIMARY, ALIGN_CENTER);
         x += bw_s + scale_px(6, dpi);
     }
     if is_dst {
-        let bw_d = scale_px(44, dpi);
+        let bw_d = scale_px(48, dpi);
         let r = RECT {
             left: x,
-            top: header_y + scale_px(2, dpi),
+            top: header_y + scale_px(1, dpi),
             right: x + bw_d,
-            bottom: header_y + header_h - scale_px(2, dpi),
+            bottom: header_y + header_h - scale_px(1, dpi),
         };
         draw_rounded_rect(hdc, &r, scale_px(5, dpi), C_ACCENT_GOLD, C_ACCENT_GOLD, 1);
-        draw_text_ex(hdc, "目標", &r, fonts.small_bold, C_TEXT_DARK, ALIGN_CENTER);
+        draw_text_ex(hdc, "目標", &r, fonts.badge, C_TEXT_DARK, ALIGN_CENTER);
         x += bw_d + scale_px(6, dpi);
     }
 
-    // 右側 badges（從右向左排）
+    // 右側 badges（從右向左排，加寬避免筆畫密集字型如「碟」壓縮糊掉）
     let mut rx = inner_r;
     let align_ok = !disk.partition_table.has_misaligned_partitions();
     let align_text = disk.partition_table.overall_alignment_label_zh();
-    let align_w = scale_px(94, dpi);
+    let align_w = scale_px(108, dpi);
     rx -= align_w;
     let align_r = RECT {
         left: rx,
-        top: header_y + scale_px(2, dpi),
+        top: header_y + scale_px(1, dpi),
         right: rx + align_w,
-        bottom: header_y + header_h - scale_px(2, dpi),
+        bottom: header_y + header_h - scale_px(1, dpi),
     };
     draw_rounded_rect(
         hdc,
@@ -289,13 +282,13 @@ fn draw_disk_card(
 
     // 格式 badge (GPT / MBR / RAW)
     let style_text = disk.partition_table.style.label_zh();
-    let style_w = scale_px(70, dpi);
+    let style_w = scale_px(72, dpi);
     rx -= style_w;
     let style_r = RECT {
         left: rx,
-        top: header_y + scale_px(2, dpi),
+        top: header_y + scale_px(1, dpi),
         right: rx + style_w,
-        bottom: header_y + header_h - scale_px(2, dpi),
+        bottom: header_y + header_h - scale_px(1, dpi),
     };
     draw_rounded_rect(
         hdc,
@@ -316,13 +309,13 @@ fn draw_disk_card(
     rx -= scale_px(6, dpi);
 
     // 介面 badge (NVMe / SATA / USB)
-    let bus_w = scale_px(56, dpi);
+    let bus_w = scale_px(60, dpi);
     rx -= bus_w;
     let bus_r = RECT {
         left: rx,
-        top: header_y + scale_px(2, dpi),
+        top: header_y + scale_px(1, dpi),
         right: rx + bus_w,
-        bottom: header_y + header_h - scale_px(2, dpi),
+        bottom: header_y + header_h - scale_px(1, dpi),
     };
     draw_rounded_rect(
         hdc,
@@ -343,21 +336,28 @@ fn draw_disk_card(
     rx -= scale_px(6, dpi);
 
     if disk.is_system_disk {
-        let sys_w = scale_px(54, dpi);
+        let sys_w = scale_px(64, dpi);
         rx -= sys_w;
         let sys_r = RECT {
             left: rx,
-            top: header_y + scale_px(2, dpi),
+            top: header_y + scale_px(1, dpi),
             right: rx + sys_w,
-            bottom: header_y + header_h - scale_px(2, dpi),
+            bottom: header_y + header_h - scale_px(1, dpi),
         };
-        draw_rounded_rect(hdc, &sys_r, scale_px(5, dpi), C_RED_BG, C_RED_WARN, 1);
+        draw_rounded_rect(
+            hdc,
+            &sys_r,
+            scale_px(5, dpi),
+            rgb(185, 28, 28),
+            rgb(248, 113, 113),
+            1,
+        );
         draw_text_ex(
             hdc,
             "系統碟",
             &sys_r,
             fonts.badge,
-            C_TEXT_PRIMARY,
+            rgb(255, 255, 255),
             ALIGN_CENTER,
         );
         rx -= scale_px(6, dpi);
@@ -365,13 +365,11 @@ fn draw_disk_card(
 
     // 中央型號與容量文字
     let title_str = format!(
-        "{}   [{} · {} · SMART:{}]",
+        "{}   [{} · {}B/{}B · SMART:{}]",
         disk.model,
         format_bytes_human(disk.size_bytes),
-        format!(
-            "{}B/{}B",
-            disk.logical_sector_size, disk.physical_sector_size
-        ),
+        disk.logical_sector_size,
+        disk.physical_sector_size,
         disk.smart_health.label_zh()
     );
     draw_text_ex(
@@ -391,7 +389,7 @@ fn draw_disk_card(
     // === 分割區視覺化長條圖 ===
     let bar_r = RECT {
         left: inner_l,
-        top: card.top + scale_px(38, dpi),
+        top: card.top + scale_px(40, dpi),
         right: inner_r,
         bottom: card.bottom - scale_px(10, dpi),
     };
@@ -408,7 +406,7 @@ fn draw_partition_bar(hdc: HDC, bar: &RECT, dpi: u32, fonts: &FontSet, disk: &Di
         bottom: (bar.bottom - 1).max(bar.top + 1),
     };
     unsafe {
-        let hatch = CreateHatchBrush(HS_BDIAGONAL as i32, C_UNALLOC_STRIPE);
+        let hatch = CreateHatchBrush(HS_BDIAGONAL, C_UNALLOC_STRIPE);
         let prev_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(
             hdc,
             windows_sys::Win32::Graphics::Gdi::TRANSPARENT as i32,

@@ -24,8 +24,12 @@ use fast_hdd_clone_core::disk::windows_disk::{
     enumerate_physical_disks, is_running_as_admin, is_winpe_environment, WindowsRawDisk,
 };
 use fast_hdd_clone_core::disk::{BlockDevice, DiskInfo};
+use fast_hdd_clone_core::engine::windows_boot::{
+    extend_ntfs_volume_windows, repair_cloned_disk_boot_windows,
+};
 use fast_hdd_clone_core::engine::{
-    clone_1to1, validate_clone_safety, BadSectorPolicy, CloneOptions, CloneReport,
+    clone_1to1, execute_smart_clone, plan_smart_clone, validate_clone_safety, BadSectorPolicy,
+    CloneOptions, CloneReport, SmartCloneMode, SmartCloneOptions, SmartCloneReport,
 };
 use fast_hdd_clone_core::simd::{detect_cpu_isa, CpuIsaInfo};
 use fast_hdd_clone_core::text_zhtw::{format_bytes_human, to_utf16_null};
@@ -79,8 +83,10 @@ const ID_BTN_ABOUT: isize = 1004;
 const ID_BTN_INIT: isize = 1005;
 const ID_BTN_CONVERT: isize = 1006;
 const ID_BTN_FORMAT: isize = 1007;
+const ID_BTN_REPAIR_BOOT: isize = 1008;
 const ID_CB_SOURCE: isize = 1010;
 const ID_CB_TARGET: isize = 1011;
+const ID_CB_MODE: isize = 1012;
 const ID_CHK_BAD_SECTOR: isize = 1020;
 const ID_CHK_VERIFY: isize = 1021;
 const ID_CHK_CLEAN_ZERO: isize = 1022;
@@ -93,7 +99,7 @@ const WM_SETFONT: u32 = 0x0030;
 
 const BANNER_H_BASE: i32 = 106;
 const TOOLBAR_H_BASE: i32 = 44;
-const BOTTOM_H_BASE: i32 = 188;
+const BOTTOM_H_BASE: i32 = 218;
 const BST_CHECKED: usize = 1;
 
 static SMOKE_MODE: AtomicBool = AtomicBool::new(false);
@@ -111,17 +117,24 @@ struct ChildHandles {
     btn_init: HWND,
     btn_convert: HWND,
     btn_format: HWND,
+    btn_repair_boot: HWND,
     btn_about: HWND,
     cb_source: HWND,
     cb_target: HWND,
+    cb_mode: HWND,
     chk_bad_sector: HWND,
     chk_verify: HWND,
     chk_clean_zero: HWND,
 }
 
+enum FinishedJob {
+    Clone1to1(CloneReport),
+    SmartClone(SmartCloneReport, Vec<String>),
+}
+
 struct SharedWorkerState {
     progress: ProgressView,
-    finished_report: Option<CloneReport>,
+    finished_job: Option<FinishedJob>,
     finished_error: Option<String>,
     running: bool,
 }
@@ -257,22 +270,31 @@ fn layout_children(handles: ChildHandles, dpi: u32) {
     // 全部使用 bRepaint = 0，完成後統一 InvalidateRect，避免同步重繪觸發訊息重入
     unsafe {
         let mut x = pad;
-        let gap = scale_px(7, dpi);
-        MoveWindow(handles.btn_refresh, x, btn_y, scale_px(108, dpi), btn_h, 0);
-        x += scale_px(108, dpi) + gap;
-        MoveWindow(handles.btn_start, x, btn_y, scale_px(126, dpi), btn_h, 0);
-        x += scale_px(126, dpi) + gap;
-        MoveWindow(handles.btn_cancel, x, btn_y, scale_px(76, dpi), btn_h, 0);
-        x += scale_px(76, dpi) + scale_px(14, dpi);
-
-        // M2 磁碟工具按鈕群
-        MoveWindow(handles.btn_init, x, btn_y, scale_px(120, dpi), btn_h, 0);
+        let gap = scale_px(6, dpi);
+        MoveWindow(handles.btn_refresh, x, btn_y, scale_px(102, dpi), btn_h, 0);
+        x += scale_px(102, dpi) + gap;
+        MoveWindow(handles.btn_start, x, btn_y, scale_px(120, dpi), btn_h, 0);
         x += scale_px(120, dpi) + gap;
-        MoveWindow(handles.btn_convert, x, btn_y, scale_px(142, dpi), btn_h, 0);
-        x += scale_px(142, dpi) + gap;
-        MoveWindow(handles.btn_format, x, btn_y, scale_px(104, dpi), btn_h, 0);
+        MoveWindow(handles.btn_cancel, x, btn_y, scale_px(70, dpi), btn_h, 0);
+        x += scale_px(70, dpi) + scale_px(12, dpi);
 
-        let about_w = scale_px(154, dpi);
+        // M2 / M3 磁碟整備工具按鈕群
+        MoveWindow(handles.btn_init, x, btn_y, scale_px(112, dpi), btn_h, 0);
+        x += scale_px(112, dpi) + gap;
+        MoveWindow(handles.btn_convert, x, btn_y, scale_px(134, dpi), btn_h, 0);
+        x += scale_px(134, dpi) + gap;
+        MoveWindow(handles.btn_format, x, btn_y, scale_px(96, dpi), btn_h, 0);
+        x += scale_px(96, dpi) + gap;
+        MoveWindow(
+            handles.btn_repair_boot,
+            x,
+            btn_y,
+            scale_px(108, dpi),
+            btn_h,
+            0,
+        );
+
+        let about_w = scale_px(152, dpi);
         MoveWindow(
             handles.btn_about,
             client.right - pad - about_w,
@@ -287,7 +309,7 @@ fn layout_children(handles: ChildHandles, dpi: u32) {
         MoveWindow(
             handles.cb_source,
             cb_x,
-            bottom_r.top + scale_px(10, dpi),
+            bottom_r.top + scale_px(8, dpi),
             cb_w,
             scale_px(260, dpi),
             0,
@@ -295,13 +317,21 @@ fn layout_children(handles: ChildHandles, dpi: u32) {
         MoveWindow(
             handles.cb_target,
             cb_x,
-            bottom_r.top + scale_px(42, dpi),
+            bottom_r.top + scale_px(40, dpi),
             cb_w,
             scale_px(260, dpi),
             0,
         );
+        MoveWindow(
+            handles.cb_mode,
+            cb_x,
+            bottom_r.top + scale_px(72, dpi),
+            cb_w,
+            scale_px(200, dpi),
+            0,
+        );
 
-        let chk_y = bottom_r.top + scale_px(76, dpi);
+        let chk_y = bottom_r.top + scale_px(108, dpi);
         let chk_h = scale_px(24, dpi);
         MoveWindow(
             handles.chk_bad_sector,
@@ -315,15 +345,15 @@ fn layout_children(handles: ChildHandles, dpi: u32) {
             handles.chk_verify,
             pad + scale_px(186, dpi),
             chk_y,
-            scale_px(240, dpi),
+            scale_px(260, dpi),
             chk_h,
             0,
         );
         MoveWindow(
             handles.chk_clean_zero,
-            pad + scale_px(434, dpi),
+            pad + scale_px(454, dpi),
             chk_y,
-            scale_px(290, dpi),
+            scale_px(300, dpi),
             chk_h,
             0,
         );
@@ -353,8 +383,10 @@ fn set_controls_enabled(handles: ChildHandles, running: bool) {
         EnableWindow(handles.btn_init, idle);
         EnableWindow(handles.btn_convert, idle);
         EnableWindow(handles.btn_format, idle);
+        EnableWindow(handles.btn_repair_boot, idle);
         EnableWindow(handles.cb_source, idle);
         EnableWindow(handles.cb_target, idle);
+        EnableWindow(handles.cb_mode, idle);
         EnableWindow(handles.chk_bad_sector, idle);
         EnableWindow(handles.chk_verify, idle);
         EnableWindow(handles.chk_clean_zero, idle);
@@ -384,7 +416,7 @@ fn refresh_disks_unborrowed() {
                     source_idx = Some(0);
                     target_idx = if disks.len() > 1 { Some(1) } else { None };
                     state.progress_view.status_message = format!(
-                        "已掃描到 {} 顆實體硬碟，請核對來源與目標後再執行 1:1 極速對烤。",
+                        "已掃描到 {} 顆實體硬碟，請選擇來源、目標與對烤模式（支援 1:1 / 小烤大 / 大烤小）。",
                         disks.len()
                     );
                 } else {
@@ -458,7 +490,15 @@ fn start_clone_unborrowed() {
         return;
     };
 
-    let safety = match validate_clone_safety(&src_info, &dst_info, is_winpe, false) {
+    let mode_sel = unsafe { SendMessageW(handles.cb_mode, CB_GETCURSEL, 0, 0) };
+    let smart_mode = match mode_sel {
+        1 => Some(SmartCloneMode::SmallToLarge),
+        2 => Some(SmartCloneMode::LargeToSmall),
+        _ => None,
+    };
+    let allow_truncate = matches!(smart_mode, Some(SmartCloneMode::LargeToSmall));
+
+    let safety = match validate_clone_safety(&src_info, &dst_info, is_winpe, allow_truncate) {
         Ok(s) => s,
         Err(e) => {
             msg_box(
@@ -478,22 +518,109 @@ fn start_clone_unborrowed() {
     let clean_zero =
         unsafe { SendMessageW(handles.chk_clean_zero, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
 
-    let mut confirm = format!(
-        "即將執行「1:1 極速逐扇區對烤」，請最後一次核對磁碟資訊：\n\n\
-         【來源硬碟 (讀取)】\n磁碟 {}：{} ({})\n序號：{}\n\n\
-         【目標硬碟 (將被完全覆寫！)】\n磁碟 {}：{} ({})\n序號：{}\n\n\
-         ※ 目標硬碟上的所有分割區與資料將永久遺失且無法復原！",
-        src_info.index,
-        src_info.model,
-        format_bytes_human(src_info.size_bytes),
-        src_info.serial,
-        dst_info.index,
-        dst_info.model,
-        format_bytes_human(dst_info.size_bytes),
-        dst_info.serial
-    );
+    let bad_policy = if skip_bad {
+        BadSectorPolicy::SkipAndZero { max_retries: 2 }
+    } else {
+        BadSectorPolicy::Abort
+    };
+
+    let mut confirm = if let Some(sm) = smart_mode {
+        let ro_src = match WindowsRawDisk::open_readonly(&src_info.device_path) {
+            Ok(d) => d,
+            Err(e) => {
+                msg_box(
+                    handles.hwnd,
+                    "開啟來源磁碟失敗",
+                    &e.to_string(),
+                    MB_OK | MB_ICONERROR,
+                );
+                return;
+            }
+        };
+        let preview_opts = SmartCloneOptions {
+            mode: sm,
+            relocate_trailing_winre: true,
+            regenerate_target_disk_guid: true,
+            chunk_size: src_info.bus_type.recommended_chunk_size(),
+            bad_sector_policy: bad_policy,
+            repair_windows_boot: false,
+        };
+        let plan = match plan_smart_clone(
+            &ro_src,
+            dst_info.size_bytes,
+            dst_info.logical_sector_size,
+            &preview_opts,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                msg_box(
+                    handles.hwnd,
+                    "智慧克隆分析失敗",
+                    &e.to_string(),
+                    MB_OK | MB_ICONERROR,
+                );
+                return;
+            }
+        };
+        if !plan.eligible {
+            msg_box(
+                handles.hwnd,
+                "智慧克隆安全攔截",
+                &plan.blocking_reasons.join("\n\n"),
+                MB_OK | MB_ICONERROR,
+            );
+            return;
+        }
+        let mut s = format!(
+            "即將執行「智慧對烤：{}」，請確認以下分割區規劃：\n\n\
+             【來源】磁碟 {}：{} ({})\n【目標 (將被覆寫！)】磁碟 {}：{} ({})\n\
+             預計寫入：{}  |  跳過空白：{}\n\n【分割區搬移明細】\n",
+            plan.effective_mode.label_zh(),
+            src_info.index,
+            src_info.model,
+            format_bytes_human(src_info.size_bytes),
+            dst_info.index,
+            dst_info.model,
+            format_bytes_human(dst_info.size_bytes),
+            format_bytes_human(plan.estimated_copy_bytes),
+            format_bytes_human(plan.estimated_skip_bytes)
+        );
+        for t in &plan.transfers {
+            s.push_str(&format!(
+                "• #{} {}：{} → {} [{}]\n",
+                t.source.index,
+                t.source.name,
+                format_bytes_human(t.source.size_bytes),
+                format_bytes_human(t.dst_size_bytes),
+                t.action_label
+            ));
+        }
+        if !plan.warnings.is_empty() {
+            s.push_str("\n【提示】\n");
+            for w in &plan.warnings {
+                s.push_str(&format!("• {}\n", w));
+            }
+        }
+        s
+    } else {
+        format!(
+            "即將執行「1:1 極速逐扇區對烤」，請最後一次核對磁碟資訊：\n\n\
+             【來源硬碟 (讀取)】\n磁碟 {}：{} ({})\n序號：{}\n\n\
+             【目標硬碟 (將被完全覆寫！)】\n磁碟 {}：{} ({})\n序號：{}\n\n\
+             ※ 目標硬碟上的所有分割區與資料將永久遺失且無法復原！",
+            src_info.index,
+            src_info.model,
+            format_bytes_human(src_info.size_bytes),
+            src_info.serial,
+            dst_info.index,
+            dst_info.model,
+            format_bytes_human(dst_info.size_bytes),
+            dst_info.serial
+        )
+    };
+
     if !safety.warnings.is_empty() {
-        confirm.push_str("\n\n【注意事項】\n");
+        confirm.push_str("\n\n【安全注意事項】\n");
         for w in &safety.warnings {
             confirm.push_str(&format!("• {}\n", w));
         }
@@ -509,18 +636,6 @@ fn start_clone_unborrowed() {
     if answer != IDYES {
         return;
     }
-
-    let options = CloneOptions {
-        chunk_size: src_info.bus_type.recommended_chunk_size(),
-        queue_depth: 4,
-        target_is_clean_zeroed: clean_zero,
-        bad_sector_policy: if skip_bad {
-            BadSectorPolicy::SkipAndZero { max_retries: 2 }
-        } else {
-            BadSectorPolicy::Abort
-        },
-        verify_after_clone: verify,
-    };
 
     let cancel = Arc::new(AtomicBool::new(false));
     let init_progress = ProgressView {
@@ -545,7 +660,7 @@ fn start_clone_unborrowed() {
     {
         let mut ws = worker_state.lock().unwrap_or_else(|e| e.into_inner());
         ws.running = true;
-        ws.finished_report = None;
+        ws.finished_job = None;
         ws.finished_error = None;
         ws.progress = init_progress;
     }
@@ -559,9 +674,11 @@ fn start_clone_unborrowed() {
     let src_path = src_info.device_path.clone();
     let dst_path = dst_info.device_path.clone();
     let dst_num = dst_info.index;
+    let dst_lss = dst_info.logical_sector_size.max(512) as u64;
+    let chunk_size = src_info.bus_type.recommended_chunk_size();
 
     thread::spawn(move || {
-        let result = (|| -> Result<CloneReport, String> {
+        let result = (|| -> Result<FinishedJob, String> {
             let src_dev: Arc<dyn BlockDevice> =
                 Arc::new(WindowsRawDisk::open_readonly(&src_path).map_err(|e| e.to_string())?);
             let dst_dev: Arc<dyn BlockDevice> = Arc::new(
@@ -569,36 +686,98 @@ fn start_clone_unborrowed() {
                     .map_err(|e| e.to_string())?,
             );
 
-            clone_1to1(src_dev, dst_dev, &options, cancel, |p| {
-                let pct = if p.total_bytes > 0 {
-                    (p.bytes_processed as f64 / p.total_bytes as f64) * 100.0
-                } else {
-                    100.0
+            if let Some(sm) = smart_mode {
+                let s_opts = SmartCloneOptions {
+                    mode: sm,
+                    relocate_trailing_winre: true,
+                    regenerate_target_disk_guid: true,
+                    chunk_size,
+                    bad_sector_policy: bad_policy,
+                    repair_windows_boot: false,
                 };
-                if let Ok(mut ws) = worker_state.lock() {
-                    ws.progress = ProgressView {
-                        active: true,
-                        percent: pct,
-                        processed: p.bytes_processed,
-                        total: p.total_bytes,
-                        cur_mbps: p.current_speed_mbps,
-                        avg_mbps: p.average_speed_mbps,
-                        eta_seconds: p.eta_seconds,
-                        bad_sectors: p.bad_sector_count,
-                        phase_label: ProgressView::from_phase(p.phase),
-                        status_message: "請勿拔除硬碟線材或關閉電源…".to_string(),
-                        is_error: false,
-                        is_done: false,
+                let report = execute_smart_clone(src_dev, dst_dev.clone(), &s_opts, cancel, |p| {
+                    let pct = if p.total_bytes > 0 {
+                        (p.bytes_processed as f64 / p.total_bytes as f64) * 100.0
+                    } else {
+                        100.0
                     };
+                    if let Ok(mut ws) = worker_state.lock() {
+                        ws.progress = ProgressView {
+                            active: true,
+                            percent: pct,
+                            processed: p.bytes_processed,
+                            total: p.total_bytes,
+                            cur_mbps: p.current_speed_mbps,
+                            avg_mbps: p.average_speed_mbps,
+                            eta_seconds: p.eta_seconds,
+                            bad_sectors: p.bad_sector_count,
+                            phase_label: ProgressView::from_phase(p.phase),
+                            status_message: format!(
+                                "{} | 已跳過空白 {}",
+                                p.current_partition,
+                                format_bytes_human(p.free_bytes_skipped)
+                            ),
+                            is_error: false,
+                            is_done: false,
+                        };
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+
+                // 釋放獨佔鎖定後嘗試對擴展之 NTFS 分割區呼叫 Windows 原生 FSCTL_EXTEND_VOLUME
+                drop(dst_dev);
+                let mut notes = Vec::new();
+                for &(p_start, p_size) in &report.expanded_ntfs_partitions {
+                    let new_secs = (p_size / dst_lss).saturating_sub(1);
+                    match extend_ntfs_volume_windows(dst_num, p_start, new_secs) {
+                        Ok(msg) => notes.push(msg),
+                        Err(e) => notes.push(format!(
+                            "提醒：GPT/MBR 分割區邊界已擴展，原 NTFS 資料完整保留，但線上延伸回傳「{}」（可開機進入目標系統或於磁碟管理/diskpart 執行 extend filesystem 完成）。",
+                            e
+                        )),
+                    }
                 }
-            })
-            .map_err(|e| e.to_string())
+                Ok(FinishedJob::SmartClone(report, notes))
+            } else {
+                let options = CloneOptions {
+                    chunk_size,
+                    queue_depth: 4,
+                    target_is_clean_zeroed: clean_zero,
+                    bad_sector_policy: bad_policy,
+                    verify_after_clone: verify,
+                };
+                let report = clone_1to1(src_dev, dst_dev, &options, cancel, |p| {
+                    let pct = if p.total_bytes > 0 {
+                        (p.bytes_processed as f64 / p.total_bytes as f64) * 100.0
+                    } else {
+                        100.0
+                    };
+                    if let Ok(mut ws) = worker_state.lock() {
+                        ws.progress = ProgressView {
+                            active: true,
+                            percent: pct,
+                            processed: p.bytes_processed,
+                            total: p.total_bytes,
+                            cur_mbps: p.current_speed_mbps,
+                            avg_mbps: p.average_speed_mbps,
+                            eta_seconds: p.eta_seconds,
+                            bad_sectors: p.bad_sector_count,
+                            phase_label: ProgressView::from_phase(p.phase),
+                            status_message: "請勿拔除硬碟線材或關閉電源…".to_string(),
+                            is_error: false,
+                            is_done: false,
+                        };
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+                Ok(FinishedJob::Clone1to1(report))
+            }
         })();
 
         if let Ok(mut ws) = worker_state.lock() {
             ws.running = false;
             match result {
-                Ok(report) => ws.finished_report = Some(report),
+                Ok(job) => ws.finished_job = Some(job),
                 Err(msg) => ws.finished_error = Some(msg),
             }
         }
@@ -654,6 +833,47 @@ fn run_m2_action(kind: isize) {
         ID_BTN_INIT => run_init_disk_workflow(hwnd, &disk, is_winpe),
         ID_BTN_CONVERT => run_convert_mbr_gpt_workflow(hwnd, &disk, is_winpe),
         ID_BTN_FORMAT => run_create_or_format_workflow(hwnd, dpi, &disk, is_winpe),
+        ID_BTN_REPAIR_BOOT => {
+            if !is_winpe && disk.is_system_disk {
+                msg_box(
+                    hwnd,
+                    "安全防護攔截",
+                    "桌面模式禁止直接對運作中之 Windows 系統碟執行開機引導覆寫，請改選擇已克隆好的目標磁碟。",
+                    MB_OK | MB_ICONERROR,
+                );
+                return;
+            }
+            let prompt = format!(
+                "即將自動偵測磁碟 #{}（{} / {}）上的 Windows 目錄與 ESP/Active 開機區，並呼叫 bcdboot.exe 重建開機引導檔。\n\n確定要執行嗎？",
+                disk.index,
+                disk.model,
+                disk.partition_table.style.label_zh()
+            );
+            if msg_box(
+                hwnd,
+                "修復開機引導 (UEFI/MBR)",
+                &prompt,
+                MB_YESNO | MB_ICONWARNING,
+            ) != IDYES
+            {
+                return;
+            }
+            match repair_cloned_disk_boot_windows(disk.index) {
+                Ok(msg) => {
+                    msg_box(hwnd, "開機引導修復完成", &msg, MB_OK | MB_ICONINFORMATION);
+                    false
+                }
+                Err(e) => {
+                    msg_box(
+                        hwnd,
+                        "開機引導修復失敗",
+                        &e.to_string(),
+                        MB_OK | MB_ICONERROR,
+                    );
+                    false
+                }
+            }
+        }
         _ => false,
     };
     if changed {
@@ -817,7 +1037,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 hwnd,
                 hinst,
                 "BUTTON",
-                "開始 1:1 極速對烤",
+                "開始極速對烤",
                 BS_PUSHBUTTON as u32 | WS_TABSTOP,
                 ID_BTN_START,
                 fonts.body_bold,
@@ -859,6 +1079,15 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 ID_BTN_FORMAT,
                 fonts.small_bold,
             );
+            let btn_repair_boot = create_child(
+                hwnd,
+                hinst,
+                "BUTTON",
+                "修復開機引導",
+                BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                ID_BTN_REPAIR_BOOT,
+                fonts.small_bold,
+            );
             let btn_about = create_child(
                 hwnd,
                 hinst,
@@ -887,6 +1116,24 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 ID_CB_TARGET,
                 fonts.body,
             );
+            let cb_mode = create_child(
+                hwnd,
+                hinst,
+                "COMBOBOX",
+                "",
+                CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP,
+                ID_CB_MODE,
+                fonts.small_bold,
+            );
+            for label in [
+                "1:1 逐扇區對烤（全碟完整鏡像）",
+                "智慧對烤：小烤大（跳過空白 + 後移 WinRE 擴展 C 槽）",
+                "智慧對烤：大烤小（依 NTFS/FAT32 已用空間安全縮容）",
+            ] {
+                let w = to_utf16_null(label);
+                SendMessageW(cb_mode, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+            }
+            SendMessageW(cb_mode, CB_SETCURSEL, 0, 0);
 
             let chk_bad_sector = create_child(
                 hwnd,
@@ -902,7 +1149,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 hwnd,
                 hinst,
                 "BUTTON",
-                "完成後 xxHash3 完整性校驗",
+                "完成後 xxHash3 完整性校驗 (1:1)",
                 BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
                 ID_CHK_VERIFY,
                 fonts.small,
@@ -911,7 +1158,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 hwnd,
                 hinst,
                 "BUTTON",
-                "目標為全新/已清零碟（跳過全零寫入加速）",
+                "目標為全新/已清零碟（1:1 跳過全零寫入）",
                 BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
                 ID_CHK_CLEAN_ZERO,
                 fonts.small,
@@ -928,9 +1175,11 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 btn_init,
                 btn_convert,
                 btn_format,
+                btn_repair_boot,
                 btn_about,
                 cb_source,
                 cb_target,
+                cb_mode,
                 chk_bad_sector,
                 chk_verify,
                 chk_clean_zero,
@@ -950,7 +1199,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 scan_completed: false,
                 worker: Arc::new(Mutex::new(SharedWorkerState {
                     progress: ProgressView::default(),
-                    finished_report: None,
+                    finished_job: None,
                     finished_error: None,
                     running: false,
                 })),
@@ -1077,7 +1326,10 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         InvalidateRect(hwnd, null(), 0);
                     }
                 }
-                (ID_BTN_INIT, _) | (ID_BTN_CONVERT, _) | (ID_BTN_FORMAT, _) => {
+                (ID_BTN_INIT, _)
+                | (ID_BTN_CONVERT, _)
+                | (ID_BTN_FORMAT, _)
+                | (ID_BTN_REPAIR_BOOT, _) => {
                     run_m2_action(id);
                 }
                 (ID_BTN_ABOUT, _) => show_about_dialog_unborrowed(),
@@ -1126,7 +1378,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             0
         }
         WM_TIMER if wparam == TIMER_POLL_PROGRESS => {
-            let mut done_report: Option<CloneReport> = None;
+            let mut done_job: Option<FinishedJob> = None;
             let mut done_err: Option<String> = None;
             let mut finished_handles: Option<ChildHandles> = None;
 
@@ -1136,27 +1388,44 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         if let Ok(mut ws) = state.worker.lock() {
                             state.progress_view = ws.progress.clone();
                             if !ws.running {
-                                done_report = ws.finished_report.take();
+                                done_job = ws.finished_job.take();
                                 done_err = ws.finished_error.take();
                             }
                         }
-                        if done_report.is_some() || done_err.is_some() {
+                        if done_job.is_some() || done_err.is_some() {
                             finished_handles = Some(state.handles);
                             state.cancel_flag = None;
-                            if let Some(ref r) = done_report {
+                            if let Some(ref job) = done_job {
                                 state.progress_view.active = false;
                                 state.progress_view.is_done = true;
                                 state.progress_view.percent = 100.0;
-                                state.progress_view.avg_mbps = r.avg_speed_mbps;
-                                state.progress_view.bad_sectors = r.bad_sectors.len();
-                                state.progress_view.phase_label = "對烤完成".to_string();
-                                state.progress_view.status_message = format!(
-                                    "對烤成功！耗時 {:.1} 秒 · 平均 {:.1} MB/s · 壞軌 {} 個 · xxHash3=0x{:016X}",
-                                    r.elapsed_secs,
-                                    r.avg_speed_mbps,
-                                    r.bad_sectors.len(),
-                                    r.source_xxh3
-                                );
+                                match job {
+                                    FinishedJob::Clone1to1(r) => {
+                                        state.progress_view.avg_mbps = r.avg_speed_mbps;
+                                        state.progress_view.bad_sectors = r.bad_sectors.len();
+                                        state.progress_view.phase_label = "對烤完成".to_string();
+                                        state.progress_view.status_message = format!(
+                                            "1:1 對烤成功！耗時 {:.1} 秒 · 平均 {:.1} MB/s · 壞軌 {} 個 · xxHash3=0x{:016X}",
+                                            r.elapsed_secs,
+                                            r.avg_speed_mbps,
+                                            r.bad_sectors.len(),
+                                            r.source_xxh3
+                                        );
+                                    }
+                                    FinishedJob::SmartClone(r, _) => {
+                                        state.progress_view.avg_mbps = r.avg_speed_mbps;
+                                        state.progress_view.bad_sectors = r.bad_sectors.len();
+                                        state.progress_view.phase_label =
+                                            "智慧克隆完成".to_string();
+                                        state.progress_view.status_message = format!(
+                                            "智慧克隆成功！耗時 {:.1} 秒 · 寫入 {} · 跳過空白 {} · 新簽章/GUID={}",
+                                            r.elapsed_secs,
+                                            format_bytes_human(r.bytes_written),
+                                            format_bytes_human(r.free_bytes_skipped),
+                                            r.target_disk_id
+                                        );
+                                    }
+                                }
                             } else if let Some(ref err) = done_err {
                                 state.progress_view.active = false;
                                 state.progress_view.is_error = true;
@@ -1174,26 +1443,51 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             InvalidateRect(hwnd, null(), 0);
 
-            if let Some(r) = done_report {
-                let msg = format!(
-                    "1:1 極速對烤完成！\n\n\
-                     總容量：{}\n實際寫入：{}\n偵測全零：{}\n略過寫入：{}\n\
-                     壞軌總數：{}\n總耗時：{:.2} 秒\n平均速度：{:.1} MB/s\n\
-                     來源 xxHash3：0x{:016X}{}",
-                    format_bytes_human(r.total_bytes),
-                    format_bytes_human(r.bytes_written),
-                    format_bytes_human(r.zero_bytes_detected),
-                    format_bytes_human(r.zero_bytes_skipped),
-                    r.bad_sectors.len(),
-                    r.elapsed_secs,
-                    r.avg_speed_mbps,
-                    r.source_xxh3,
-                    if r.target_xxh3.is_some() {
-                        "\n目標校驗：完全一致 ✓"
-                    } else {
-                        ""
+            if let Some(job) = done_job {
+                let msg = match job {
+                    FinishedJob::Clone1to1(r) => format!(
+                        "1:1 極速對烤完成！\n\n\
+                         總容量：{}\n實際寫入：{}\n偵測全零：{}\n略過寫入：{}\n\
+                         壞軌總數：{}\n總耗時：{:.2} 秒\n平均速度：{:.1} MB/s\n\
+                         來源 xxHash3：0x{:016X}{}",
+                        format_bytes_human(r.total_bytes),
+                        format_bytes_human(r.bytes_written),
+                        format_bytes_human(r.zero_bytes_detected),
+                        format_bytes_human(r.zero_bytes_skipped),
+                        r.bad_sectors.len(),
+                        r.elapsed_secs,
+                        r.avg_speed_mbps,
+                        r.source_xxh3,
+                        if r.target_xxh3.is_some() {
+                            "\n目標校驗：完全一致 ✓"
+                        } else {
+                            ""
+                        }
+                    ),
+                    FinishedJob::SmartClone(r, notes) => {
+                        let mut s = format!(
+                            "智慧克隆完成（{}）！\n\n\
+                             實際寫入：{}\n跳過空白：{}\n壞軌總數：{}\n\
+                             總耗時：{:.2} 秒\n平均速度：{:.1} MB/s\n\
+                             目標磁碟新簽章 / GUID：{}\n",
+                            r.effective_mode.label_zh(),
+                            format_bytes_human(r.bytes_written),
+                            format_bytes_human(r.free_bytes_skipped),
+                            r.bad_sectors.len(),
+                            r.elapsed_secs,
+                            r.avg_speed_mbps,
+                            r.target_disk_id
+                        );
+                        if !notes.is_empty() {
+                            s.push_str("\n【後續處理結果】\n");
+                            for n in notes {
+                                s.push_str(&format!("• {}\n", n));
+                            }
+                        }
+                        s.push_str("\n提示：若目標碟作為開機碟無法啟動，可點選工具列「修復開機引導」執行 UEFI/MBR bcdboot 重建。");
+                        s
                     }
-                );
+                };
                 msg_box(
                     hwnd,
                     "SXPC 三鈊電腦 — 對烤完成",
@@ -1341,6 +1635,7 @@ pub fn run_app() {
 
         let hinst = GetModuleHandleW(null());
         let class_name = to_utf16_null("SXPC_FastHddClone_MainWnd");
+        #[allow(clippy::manual_dangling_ptr)]
         let hicon = LoadIconW(hinst, 1usize as *const u16);
 
         let wc = WNDCLASSEXW {

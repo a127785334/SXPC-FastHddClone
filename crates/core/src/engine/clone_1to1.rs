@@ -401,7 +401,7 @@ where
 }
 
 /// 讀取一個大區塊；若失敗且策略允許，自動降級為逐磁區重試並將壞軌補零。
-fn read_chunk_resilient(
+pub(crate) fn read_chunk_resilient(
     src: &dyn BlockDevice,
     offset: u64,
     dst: &mut [u8],

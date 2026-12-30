@@ -159,6 +159,13 @@ jobs:
           & $cli restore-pt --target $m2 --backup $bak --yes
           Write-Host "Windows M2 初始化/4K建區/FAT32/MBR↔GPT/回溯還原全數通過！"
 
+          # M3 Windows 實機測試：analyze-usage + smart-clone (小烤大)
+          $m3_dst = Join-Path $env:RUNNER_TEMP "win_m3_dst.img"
+          & $cli analyze-usage $m2
+          & $cli smart-clone --source $m2 --target $m3_dst --mode small-to-large --target-size-mb 128 --yes
+          & $cli inspect $m3_dst
+          Write-Host "Windows M3 空間分析與智慧克隆 (小烤大) 煙霧測試通過！"
+
       - name: 打包與產生 SHA256SUMS
         shell: pwsh
         run: |
@@ -177,6 +184,6 @@ jobs:
       - name: 上傳 Windows Release 成品
         uses: actions/upload-artifact@v4
         with:
-          name: SXPC-FastHddClone-Windows-x64-M2
+          name: SXPC-FastHddClone-Windows-x64-M3
           path: dist/
           if-no-files-found: error
