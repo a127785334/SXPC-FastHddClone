@@ -226,9 +226,9 @@ pub fn draw_bottom_panel(
 
     draw_text_ex(
         hdc,
-        "SXPC 三鈊電腦 v1.0.0 · 支援 VSS 熱克隆 & 4K 無損平移",
+        "SXPC 三鈊電腦 v1.0.0 · 支援 VSS 熱克隆 / 4K 平移 / 內建 WinPE 製作器",
         &RECT {
-            left: rect.right - pad - scale_px(350, dpi),
+            left: rect.right - pad - scale_px(430, dpi),
             top: tel_top,
             right: rect.right - pad,
             bottom: tel_top + tel_h,

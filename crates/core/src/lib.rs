@@ -8,6 +8,7 @@ pub mod fs;
 pub mod partition;
 pub mod simd;
 pub mod text_zhtw;
+pub mod winpe;
 
 pub use branding::{
     reconstruct_brand_title, verify_brand_integrity, version_badge, APP_FULL_TITLE, APP_NAME,

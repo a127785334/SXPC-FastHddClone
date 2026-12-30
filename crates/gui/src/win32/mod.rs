@@ -15,6 +15,7 @@ mod disk_canvas;
 mod m2_tools;
 mod qr_sxpc;
 mod theme;
+mod winpe_dialog;
 
 use about_dialog::{decode_business_card_bgra, show_about_dialog_window};
 use banner::draw_hero_banner;
@@ -78,6 +79,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD,
     WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
+use winpe_dialog::show_winpe_dialog_window;
 
 // 控制項 ID 與自訂訊息
 const ID_BTN_REFRESH: isize = 1001;
@@ -92,6 +94,7 @@ const ID_BTN_ALIGN_4K: isize = 1009;
 const ID_CB_SOURCE: isize = 1010;
 const ID_CB_TARGET: isize = 1011;
 const ID_CB_MODE: isize = 1012;
+const ID_BTN_WINPE: isize = 1013;
 const ID_CHK_BAD_SECTOR: isize = 1020;
 const ID_CHK_VERIFY: isize = 1021;
 const ID_CHK_CLEAN_ZERO: isize = 1022;
@@ -125,6 +128,7 @@ struct ChildHandles {
     btn_format: HWND,
     btn_repair_boot: HWND,
     btn_align_4k: HWND,
+    btn_winpe: HWND,
     btn_about: HWND,
     cb_source: HWND,
     cb_target: HWND,
@@ -280,32 +284,34 @@ fn layout_children(handles: ChildHandles, dpi: u32) {
     unsafe {
         let mut x = pad;
         let gap = scale_px(6, dpi);
-        MoveWindow(handles.btn_refresh, x, btn_y, scale_px(96, dpi), btn_h, 0);
-        x += scale_px(96, dpi) + gap;
-        MoveWindow(handles.btn_start, x, btn_y, scale_px(114, dpi), btn_h, 0);
-        x += scale_px(114, dpi) + gap;
-        MoveWindow(handles.btn_cancel, x, btn_y, scale_px(68, dpi), btn_h, 0);
-        x += scale_px(68, dpi) + scale_px(10, dpi);
+        MoveWindow(handles.btn_refresh, x, btn_y, scale_px(82, dpi), btn_h, 0);
+        x += scale_px(82, dpi) + gap;
+        MoveWindow(handles.btn_start, x, btn_y, scale_px(100, dpi), btn_h, 0);
+        x += scale_px(100, dpi) + gap;
+        MoveWindow(handles.btn_cancel, x, btn_y, scale_px(56, dpi), btn_h, 0);
+        x += scale_px(56, dpi) + scale_px(8, dpi);
 
-        // M2 / M3 / M4 磁碟整備工具按鈕群
-        MoveWindow(handles.btn_init, x, btn_y, scale_px(108, dpi), btn_h, 0);
-        x += scale_px(108, dpi) + gap;
-        MoveWindow(handles.btn_convert, x, btn_y, scale_px(128, dpi), btn_h, 0);
-        x += scale_px(128, dpi) + gap;
-        MoveWindow(handles.btn_format, x, btn_y, scale_px(90, dpi), btn_h, 0);
-        x += scale_px(90, dpi) + gap;
+        // M2 / M3 / M4 / M5 磁碟整備與 WinPE 工具按鈕群
+        MoveWindow(handles.btn_init, x, btn_y, scale_px(92, dpi), btn_h, 0);
+        x += scale_px(92, dpi) + gap;
+        MoveWindow(handles.btn_convert, x, btn_y, scale_px(116, dpi), btn_h, 0);
+        x += scale_px(116, dpi) + gap;
+        MoveWindow(handles.btn_format, x, btn_y, scale_px(86, dpi), btn_h, 0);
+        x += scale_px(86, dpi) + gap;
         MoveWindow(
             handles.btn_repair_boot,
             x,
             btn_y,
-            scale_px(100, dpi),
+            scale_px(82, dpi),
             btn_h,
             0,
         );
-        x += scale_px(100, dpi) + gap;
-        MoveWindow(handles.btn_align_4k, x, btn_y, scale_px(102, dpi), btn_h, 0);
+        x += scale_px(82, dpi) + gap;
+        MoveWindow(handles.btn_align_4k, x, btn_y, scale_px(92, dpi), btn_h, 0);
+        x += scale_px(92, dpi) + gap;
+        MoveWindow(handles.btn_winpe, x, btn_y, scale_px(128, dpi), btn_h, 0);
 
-        let about_w = scale_px(148, dpi);
+        let about_w = scale_px(136, dpi);
         MoveWindow(
             handles.btn_about,
             client.right - pad - about_w,
@@ -405,6 +411,7 @@ fn set_controls_enabled(handles: ChildHandles, running: bool, is_winpe: bool) {
         EnableWindow(handles.btn_format, idle);
         EnableWindow(handles.btn_repair_boot, idle);
         EnableWindow(handles.btn_align_4k, idle);
+        EnableWindow(handles.btn_winpe, idle);
         EnableWindow(handles.cb_source, idle);
         EnableWindow(handles.cb_target, idle);
         EnableWindow(handles.cb_mode, idle);
@@ -1035,6 +1042,21 @@ fn show_about_dialog_unborrowed() {
     }
 }
 
+fn show_winpe_dialog_unborrowed() {
+    let snap = APP_STATE.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return None;
+        };
+        let state = guard.as_ref()?;
+        Some((state.handles.hwnd, state.dpi))
+    });
+    if let Some((hwnd, dpi)) = snap {
+        if show_winpe_dialog_window(hwnd, dpi) {
+            refresh_disks_unborrowed();
+        }
+    }
+}
+
 fn get_selected_disk_snap() -> Option<(HWND, u32, bool, DiskInfo)> {
     APP_STATE.with(|cell| {
         let Ok(guard) = cell.try_borrow() else {
@@ -1334,6 +1356,15 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 ID_BTN_ALIGN_4K,
                 fonts.small_bold,
             );
+            let btn_winpe = create_child(
+                hwnd,
+                hinst,
+                "BUTTON",
+                "WinPE 隨身碟/ISO",
+                BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                ID_BTN_WINPE,
+                fonts.small_bold,
+            );
             let btn_about = create_child(
                 hwnd,
                 hinst,
@@ -1437,6 +1468,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 btn_format,
                 btn_repair_boot,
                 btn_align_4k,
+                btn_winpe,
                 btn_about,
                 cb_source,
                 cb_target,
@@ -1595,6 +1627,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 | (ID_BTN_ALIGN_4K, _) => {
                     run_m2_action(id);
                 }
+                (ID_BTN_WINPE, _) => show_winpe_dialog_unborrowed(),
                 (ID_BTN_ABOUT, _) => show_about_dialog_unborrowed(),
                 (ID_CB_SOURCE, c) if c == CBN_SELCHANGE => {
                     let cb = APP_STATE.with(|cell| {

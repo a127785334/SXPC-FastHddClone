@@ -304,6 +304,94 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// [M5] 偵測本機免 ADK WinPE 製作環境（Winre.wim / ADK / 開機檔 / DISM）
+    #[command(name = "winpe-probe")]
+    WinpeProbe {
+        /// 輸出 JSON 格式結果
+        #[arg(long)]
+        json: bool,
+    },
+    /// [M5] 免安裝 ADK 製作 UEFI + Legacy BIOS 雙開機繁中 WinPE ISO 映像檔
+    #[command(name = "winpe-build-iso")]
+    WinpeBuildIso {
+        /// 輸出 ISO 映像檔路徑
+        #[arg(long)]
+        output: PathBuf,
+        /// 指定 SXPC-FastHddClone.exe 路徑（預設同目錄）
+        #[arg(long)]
+        gui_exe: Option<PathBuf>,
+        /// 指定 sxpc-clone-cli.exe 路徑（選配）
+        #[arg(long)]
+        cli_exe: Option<PathBuf>,
+        /// 自訂基底 .wim 映像（省略時自動偵測本機 Winre.wim / ADK winpe.wim）
+        #[arg(long)]
+        base_wim: Option<PathBuf>,
+        /// 選配 x64 驅動程式資料夾（遞迴注入 .inf）
+        #[arg(long)]
+        drivers: Option<PathBuf>,
+        /// 停用開機自動啟動 GUI
+        #[arg(long)]
+        no_auto_launch: bool,
+        /// 關閉程式後不保留 CMD
+        #[arg(long)]
+        no_keep_cmd: bool,
+        /// ISO 卷標（預設 SXPC_WINPE）
+        #[arg(long, default_value = "SXPC_WINPE")]
+        label: String,
+    },
+    /// [M5] 免安裝 ADK 製作 UEFI + Legacy BIOS 雙開機繁中 WinPE USB 隨身碟
+    #[command(name = "winpe-build-usb")]
+    WinpeBuildUsb {
+        /// 目標可移除式 USB 實體磁碟編號（非系統碟）
+        #[arg(long)]
+        disk: u32,
+        /// 指定 SXPC-FastHddClone.exe 路徑（預設同目錄）
+        #[arg(long)]
+        gui_exe: Option<PathBuf>,
+        /// 指定 sxpc-clone-cli.exe 路徑（選配）
+        #[arg(long)]
+        cli_exe: Option<PathBuf>,
+        /// 自訂基底 .wim 映像（省略時自動偵測）
+        #[arg(long)]
+        base_wim: Option<PathBuf>,
+        /// 選配 x64 驅動程式資料夾（遞迴注入 .inf）
+        #[arg(long)]
+        drivers: Option<PathBuf>,
+        /// 停用開機自動啟動 GUI
+        #[arg(long)]
+        no_auto_launch: bool,
+        /// 關閉程式後不保留 CMD
+        #[arg(long)]
+        no_keep_cmd: bool,
+        /// 磁碟卷標（預設 SXPC_WINPE）
+        #[arg(long, default_value = "SXPC_WINPE")]
+        label: String,
+        /// 略過互動確認
+        #[arg(long)]
+        yes: bool,
+    },
+    /// [M5] 非破壞性注入 SXPC-FastHddClone 至既有 WinPE 隨身碟或 boot.wim / WEPE64.WIM
+    #[command(name = "winpe-inject")]
+    WinpeInject {
+        /// 既有 WinPE 隨身碟根目錄（如 E:\）或 .wim 檔案路徑
+        #[arg(long)]
+        target: PathBuf,
+        /// 指定 SXPC-FastHddClone.exe 路徑（預設同目錄）
+        #[arg(long)]
+        gui_exe: Option<PathBuf>,
+        /// 指定 sxpc-clone-cli.exe 路徑（選配）
+        #[arg(long)]
+        cli_exe: Option<PathBuf>,
+        /// 選配 x64 驅動程式資料夾（遞迴注入 .inf）
+        #[arg(long)]
+        drivers: Option<PathBuf>,
+        /// 合併 winpeshl.ini 以開機自動啟動（預設不修改既有外殼）
+        #[arg(long)]
+        auto_launch: bool,
+        /// 不建立 .sxpc.bak 備份
+        #[arg(long)]
+        no_backup: bool,
+    },
 }
 
 #[cfg(windows)]
@@ -1544,6 +1632,280 @@ fn run_resume_align_4k(
     Ok(())
 }
 
+fn default_gui_exe_path(override_path: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = override_path {
+        return p;
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let cand = dir.join("SXPC-FastHddClone.exe");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from("SXPC-FastHddClone.exe")
+}
+
+fn default_cli_exe_path(override_path: Option<PathBuf>) -> Option<PathBuf> {
+    if override_path.is_some() {
+        return override_path;
+    }
+    std::env::current_exe().ok().filter(|p| p.is_file())
+}
+
+fn run_winpe_probe(json: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let info = fast_hdd_clone_core::winpe::windows_builder::probe_winpe_environment();
+        if json {
+            let s = serde_json::to_string_pretty(&info)
+                .map_err(|e| format!("JSON 序列化失敗：{}", e))?;
+            println!("{}", s);
+        } else {
+            print_banner();
+            println!("=== WinPE 免 ADK 製作環境偵測 ===");
+            println!(
+                "目前環境：{}",
+                if info.is_winpe {
+                    "WinPE 離線救援模式"
+                } else {
+                    "Windows 桌面系統"
+                }
+            );
+            println!(
+                "本機 Winre.wim：{}",
+                info.winre_wim_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "未偵測到".to_string())
+            );
+            println!(
+                "ADK winpe.wim：{}",
+                info.adk_winpe_wim_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "未安裝".to_string())
+            );
+            println!(
+                "BIOS bootmgr：{}  |  etfsboot.com：{}",
+                info.bootmgr_bios_path.is_some(),
+                info.etfsboot_path.is_some()
+            );
+            println!(
+                "UEFI bootmgfw.efi：{}  |  boot.sdi：{}",
+                info.bootmgfw_efi_path.is_some(),
+                info.boot_sdi_path.is_some()
+            );
+            println!(
+                "系統工具：DISM={}  |  bcdedit={}  |  bootsect={}",
+                info.dism_available,
+                info.bcdedit_available,
+                info.bootsect_path.is_some()
+            );
+            println!("可免裝 ADK 獨立製作：{}", info.can_build_standalone());
+            for n in &info.notes {
+                println!("• {}", n);
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if json {
+            println!("{{\"platform\":\"non-windows\",\"can_build_standalone\":false}}");
+        } else {
+            println!("目前為非 Windows 平台；請於 Windows 主機執行 winpe-probe 偵測 Winre.wim 與開機檔。");
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_winpe_build_iso(
+    output: PathBuf,
+    gui_exe: Option<PathBuf>,
+    cli_exe: Option<PathBuf>,
+    base_wim: Option<PathBuf>,
+    drivers: Option<PathBuf>,
+    no_auto_launch: bool,
+    no_keep_cmd: bool,
+    label: String,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use fast_hdd_clone_core::winpe::windows_builder::execute_winpe_build;
+        use fast_hdd_clone_core::winpe::{WinPeBaseSource, WinPeBuildOptions, WinPeOperationMode};
+        let opts = WinPeBuildOptions {
+            mode: WinPeOperationMode::CreateIso,
+            base_source: base_wim
+                .map(WinPeBaseSource::CustomWim)
+                .unwrap_or(WinPeBaseSource::AutoDetect),
+            target_usb_disk_index: None,
+            output_iso_path: Some(output),
+            existing_wim_or_drive: None,
+            gui_exe_path: default_gui_exe_path(gui_exe),
+            cli_exe_path: default_cli_exe_path(cli_exe),
+            drivers_dir: drivers,
+            auto_launch_gui: !no_auto_launch,
+            keep_cmd_after_exit: !no_keep_cmd,
+            backup_existing_wim: false,
+            volume_label: label,
+        };
+        let rep = execute_winpe_build(&opts, |p| {
+            println!(
+                "[{}/{}] {:3.0}% {}",
+                p.step_index, p.total_steps, p.percent, p.message
+            );
+        })
+        .map_err(|e| e.to_string())?;
+        println!(
+            "完成！ISO：{}（UEFI={} / BIOS={}，耗時 {:.1} 秒）",
+            rep.output_target, rep.uefi_bootable, rep.bios_bootable, rep.elapsed_secs
+        );
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            default_gui_exe_path(gui_exe),
+            default_cli_exe_path(cli_exe),
+            output,
+            base_wim,
+            drivers,
+            no_auto_launch,
+            no_keep_cmd,
+            label,
+        );
+        Err(
+            "製作 WinPE ISO 僅支援在 Windows 環境執行（需要 DISM / bcdedit / 系統開機檔）。"
+                .to_string(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_winpe_build_usb(
+    disk: u32,
+    gui_exe: Option<PathBuf>,
+    cli_exe: Option<PathBuf>,
+    base_wim: Option<PathBuf>,
+    drivers: Option<PathBuf>,
+    no_auto_launch: bool,
+    no_keep_cmd: bool,
+    label: String,
+    yes: bool,
+) -> Result<(), String> {
+    confirm_destructive(
+        &format!("USB 磁碟 #{}", disk),
+        "清除並重新分割以製作 UEFI + Legacy BIOS 雙開機 WinPE 隨身碟",
+        yes,
+    )?;
+    #[cfg(windows)]
+    {
+        use fast_hdd_clone_core::winpe::windows_builder::execute_winpe_build;
+        use fast_hdd_clone_core::winpe::{WinPeBaseSource, WinPeBuildOptions, WinPeOperationMode};
+        let opts = WinPeBuildOptions {
+            mode: WinPeOperationMode::CreateUsb,
+            base_source: base_wim
+                .map(WinPeBaseSource::CustomWim)
+                .unwrap_or(WinPeBaseSource::AutoDetect),
+            target_usb_disk_index: Some(disk),
+            output_iso_path: None,
+            existing_wim_or_drive: None,
+            gui_exe_path: default_gui_exe_path(gui_exe),
+            cli_exe_path: default_cli_exe_path(cli_exe),
+            drivers_dir: drivers,
+            auto_launch_gui: !no_auto_launch,
+            keep_cmd_after_exit: !no_keep_cmd,
+            backup_existing_wim: false,
+            volume_label: label,
+        };
+        let rep = execute_winpe_build(&opts, |p| {
+            println!(
+                "[{}/{}] {:3.0}% {}",
+                p.step_index, p.total_steps, p.percent, p.message
+            );
+        })
+        .map_err(|e| e.to_string())?;
+        println!(
+            "完成！USB 隨身碟：{}（UEFI={} / BIOS={}，耗時 {:.1} 秒）",
+            rep.output_target, rep.uefi_bootable, rep.bios_bootable, rep.elapsed_secs
+        );
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            default_gui_exe_path(gui_exe),
+            default_cli_exe_path(cli_exe),
+            disk,
+            base_wim,
+            drivers,
+            no_auto_launch,
+            no_keep_cmd,
+            label,
+        );
+        Err(
+            "製作 WinPE USB 隨身碟僅支援在 Windows 環境執行（需要 diskpart / DISM / bcdedit）。"
+                .to_string(),
+        )
+    }
+}
+
+fn run_winpe_inject(
+    target: PathBuf,
+    gui_exe: Option<PathBuf>,
+    cli_exe: Option<PathBuf>,
+    drivers: Option<PathBuf>,
+    auto_launch: bool,
+    no_backup: bool,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use fast_hdd_clone_core::winpe::windows_builder::execute_winpe_build;
+        use fast_hdd_clone_core::winpe::{WinPeBaseSource, WinPeBuildOptions, WinPeOperationMode};
+        let opts = WinPeBuildOptions {
+            mode: WinPeOperationMode::InjectExisting,
+            base_source: WinPeBaseSource::AutoDetect,
+            target_usb_disk_index: None,
+            output_iso_path: None,
+            existing_wim_or_drive: Some(target),
+            gui_exe_path: default_gui_exe_path(gui_exe),
+            cli_exe_path: default_cli_exe_path(cli_exe),
+            drivers_dir: drivers,
+            auto_launch_gui: auto_launch,
+            keep_cmd_after_exit: true,
+            backup_existing_wim: !no_backup,
+            volume_label: "SXPC_WINPE".to_string(),
+        };
+        let rep = execute_winpe_build(&opts, |p| {
+            println!(
+                "[{}/{}] {:3.0}% {}",
+                p.step_index, p.total_steps, p.percent, p.message
+            );
+        })
+        .map_err(|e| e.to_string())?;
+        println!(
+            "完成！已注入 {}（備份：{:?}，驅動數：{}，耗時 {:.1} 秒）",
+            rep.base_wim_used, rep.backup_path, rep.drivers_injected, rep.elapsed_secs
+        );
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            default_gui_exe_path(gui_exe),
+            default_cli_exe_path(cli_exe),
+            target,
+            drivers,
+            auto_launch,
+            no_backup,
+        );
+        Err("注入既有 WinPE WIM 僅支援在 Windows 環境執行（需要 DISM）。".to_string())
+    }
+}
+
 fn print_no_arg_guide() {
     print_banner();
     println!("這是命令列引擎工具 (CLI)。常用指令：");
@@ -1557,6 +1919,10 @@ fn print_no_arg_guide() {
         "  sxpc-clone-cli align-4k --target ... [--partition N] [--prefer-1mib] [--journal ...]"
     );
     println!("  sxpc-clone-cli resume-align-4k --target ... --journal ...");
+    println!("  sxpc-clone-cli winpe-probe          偵測免 ADK WinPE 製作環境");
+    println!("  sxpc-clone-cli winpe-build-iso --output SXPC-WinPE.iso [--drivers ...]");
+    println!("  sxpc-clone-cli winpe-build-usb --disk N [--drivers ...] [--yes]");
+    println!("  sxpc-clone-cli winpe-inject --target <E:\\ 或 boot.wim> [--drivers ...]");
     println!("  sxpc-clone-cli init --target ... --style <mbr|gpt>");
     println!("  sxpc-clone-cli create-part --target ... --kind fat32 --format-fat32");
     println!("  sxpc-clone-cli format-fat32 --target ... --label SXPC_FAT32");
@@ -1719,6 +2085,55 @@ fn main() -> ExitCode {
             yes,
             json,
         } => run_resume_align_4k(&target, &journal, sector_size, yes, json),
+        Commands::WinpeProbe { json } => run_winpe_probe(json),
+        Commands::WinpeBuildIso {
+            output,
+            gui_exe,
+            cli_exe,
+            base_wim,
+            drivers,
+            no_auto_launch,
+            no_keep_cmd,
+            label,
+        } => run_winpe_build_iso(
+            output,
+            gui_exe,
+            cli_exe,
+            base_wim,
+            drivers,
+            no_auto_launch,
+            no_keep_cmd,
+            label,
+        ),
+        Commands::WinpeBuildUsb {
+            disk,
+            gui_exe,
+            cli_exe,
+            base_wim,
+            drivers,
+            no_auto_launch,
+            no_keep_cmd,
+            label,
+            yes,
+        } => run_winpe_build_usb(
+            disk,
+            gui_exe,
+            cli_exe,
+            base_wim,
+            drivers,
+            no_auto_launch,
+            no_keep_cmd,
+            label,
+            yes,
+        ),
+        Commands::WinpeInject {
+            target,
+            gui_exe,
+            cli_exe,
+            drivers,
+            auto_launch,
+            no_backup,
+        } => run_winpe_inject(target, gui_exe, cli_exe, drivers, auto_launch, no_backup),
     };
 
     match res {

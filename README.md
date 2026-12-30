@@ -32,7 +32,7 @@
 | **M2** | **磁碟初始化**（MBR / GPT）、**4K/1MiB 對齊建區**、**純 Rust FAT32（突破 32 GiB 上限，支援 33 MiB – 2 TiB）**與 Windows NTFS/exFAT 格式化、**無損 MBR ↔ GPT 轉換**（含預檢與 `xxh3` `.sxpcbak` 回溯備份/還原） |
 | **M3** | 唯讀 **NTFS `$Bitmap` / FAT32 空間分析器**、**智慧克隆：小烤大**（跳過空白 + 後移 WinRE + `FSCTL_EXTEND_VOLUME`）、**智慧克隆：大烤小**（雙重邊界安全檢查，拒絕靜默截斷尾端資料）、**Disk GUID / MBR 簽章防衝突重配**、一鍵 **UEFI/MBR `bcdboot` 開機引導修復** |
 | **M4** | **Windows VSS 不重開機熱克隆**（`OverlayBlockDevice` + `Win32_ShadowCopy`，結束自動回收快照）、**離線無損 4K / 1MiB 對齊平移**（WAL 斷電保護日誌 + `xxh3` 暫存校驗 + 中斷續傳 + NTFS/FAT32 `HiddenSectors` 自動同步） |
-| **M5** | **繁中 WinPE 救援隨身碟 / ISO 一鍵打包腳本**（[`winpe/Build-SXPC-WinPE.ps1`](winpe/Build-SXPC-WinPE.ps1)，支援 Intel VMD / NVMe / RAID 驅動遞迴注入）與完整使用手冊（[`docs/WINPE_GUIDE.md`](docs/WINPE_GUIDE.md)） |
+| **M5** | **內建免 ADK「WinPE 隨身碟 / ISO 製作與注入器」**（GUI 彈窗 + CLI `winpe-probe` / `winpe-build-iso` / `winpe-build-usb` / `winpe-inject`）：純 Rust ISO 9660/Joliet/El Torito 雙開機引擎、用本機 `Winre.wim` 一鍵做 UEFI+BIOS 雙開機碟/ISO、非破壞性注入既有 PE（微PE `WEPE64.WIM` / `boot.wim`）與 Intel VMD 驅動；另附 [`winpe/Build-SXPC-WinPE.ps1`](winpe/Build-SXPC-WinPE.ps1) 與 [`docs/WINPE_GUIDE.md`](docs/WINPE_GUIDE.md) |
 
 ---
 
@@ -53,6 +53,10 @@ sxpc-clone-cli.exe smart-clone --source \\.\PhysicalDrive0 --target \\.\Physical
 sxpc-clone-cli.exe align-4k --target disk.img --dry-run
 sxpc-clone-cli.exe align-4k --target disk.img --journal align.journal.json
 sxpc-clone-cli.exe resume-align-4k --target disk.img --journal align.journal.json
+sxpc-clone-cli.exe winpe-probe
+sxpc-clone-cli.exe winpe-build-iso --output C:\Temp\SXPC-WinPE.iso --drivers .\winpe\drivers
+sxpc-clone-cli.exe winpe-build-usb --disk 2 --drivers .\winpe\drivers
+sxpc-clone-cli.exe winpe-inject --target E:\ --drivers .\winpe\drivers
 sxpc-clone-cli.exe init --target disk.img --style gpt
 sxpc-clone-cli.exe create-part --target disk.img --kind fat32 --label SXPC_DATA --format-fat32
 sxpc-clone-cli.exe format-fat32 --target disk.img --label SXPC_FAT32

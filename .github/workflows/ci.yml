@@ -64,7 +64,7 @@ jobs:
           if (-not $dumpbin) {
             throw "找不到 dumpbin.exe"
           }
-          $forbidden = @("VCRUNTIME140", "MSVCP140", "WEBVIEW2LOADER", "UCRTBASE_DEBUG", "GDIPLUS")
+          $forbidden = @("VCRUNTIME140", "MSVCP140", "WEBVIEW2LOADER", "UCRTBASE_DEBUG", "GDIPLUS", "COMDLG32", "SHELL32", "OLE32")
           foreach ($exe in @("target\release\SXPC-FastHddClone.exe", "target\release\sxpc-clone-cli.exe")) {
             Write-Host "=== 檢查 DLL 依賴: $exe ==="
             $out = & $dumpbin /dependents $exe
@@ -180,6 +180,10 @@ jobs:
           & $cli align-4k --target $m4 --journal $jrn --yes
           & $cli inspect $m4
           Write-Host "Windows M4 離線無損 4K 平移與 WAL 日誌煙霧測試通過！"
+
+          # M5 Windows 實機測試：偵測本機 WinPE 製作環境
+          & $cli winpe-probe
+          Write-Host "Windows M5 winpe-probe 免 ADK 環境偵測通過！"
 
       - name: M5 WinPE PowerShell 腳本語法檢查
         shell: pwsh
