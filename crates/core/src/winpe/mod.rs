@@ -280,24 +280,27 @@ pub fn resolve_existing_wim_path(input: &Path) -> Result<PathBuf, CloneError> {
 fn find_path_case_insensitive(base: &Path, segments: &[&str]) -> Option<PathBuf> {
     let mut cur = base.to_path_buf();
     for seg in segments {
+        if let Ok(entries) = std::fs::read_dir(&cur) {
+            let mut matched = None;
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(seg)
+                {
+                    matched = Some(entry.path());
+                    break;
+                }
+            }
+            cur = matched?;
+            continue;
+        }
         let direct = cur.join(seg);
         if direct.exists() {
             cur = direct;
-            continue;
+        } else {
+            return None;
         }
-        let entries = std::fs::read_dir(&cur).ok()?;
-        let mut matched = None;
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(seg)
-            {
-                matched = Some(entry.path());
-                break;
-            }
-        }
-        cur = matched?;
     }
     cur.is_file().then_some(cur)
 }
