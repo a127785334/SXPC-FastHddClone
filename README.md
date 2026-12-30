@@ -7,7 +7,7 @@
 
 ---
 
-## 目前版本：**v1.0.0（M1 – M5 全功能完整候選版）**
+## 目前版本：**v1.0.0（M1 – M5 正式開源版）**
 
 ### 核心特色
 1. **極致單檔可攜（WinPE 友善）**：
@@ -38,7 +38,7 @@
 
 ## 下載與安全測試建議
 
-1. 前往本倉庫 **Actions** 頁面，點選最新綠色建置，下載成品 **`SXPC-FastHddClone-Windows-x64-v1.0.0`**（含 GUI `.exe`、CLI `.exe`、`winpe/` 打包腳本、`docs/WINPE_GUIDE.md`、`CHANGELOG.md` 與 `SHA256SUMS.txt`）。
+1. 前往本倉庫 **[Releases 正式發布頁](https://github.com/a127785334/SXPC-FastHddClone/releases/latest)**（免登入 GitHub 即可直接下載）取得 **`SXPC-FastHddClone-Windows-x64-v1.0.0.zip`** 或單檔 **`SXPC-FastHddClone.exe`** / **`sxpc-clone-cli.exe`** 與 **`SHA256SUMS.txt`**。
 2. **實測提醒**：請先在 **VMware / VirtualBox / Hyper-V 虛擬機** 或 **空白／備用測試硬碟** 驗證操作流程，切勿直接對重要資料硬碟測試！
 
 ### CLI 快速指令範例

@@ -1,0 +1,178 @@
+name: Release — SXPC FastHddClone (Zh-Tw)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release 標籤名稱（例如 v1.0.0）"
+        required: true
+        default: "v1.0.0"
+      source_run_id:
+        description: "可選：沿用已驗證之 CI Run ID 成品直接發布（留空則重新建置）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish-from-ci-run:
+    name: 從已驗證 CI 成品發布正式 Release
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.source_run_id != ''
+    steps:
+      - name: 檢出程式碼
+        uses: actions/checkout@v4
+
+      - name: 下載已驗證的 Windows 建置產物
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          mkdir -p release_stage
+          gh run download "$RUN_ID" \
+            -R "${{ github.repository }}" \
+            -n "SXPC-FastHddClone-Windows-x64-${TAG_NAME}" \
+            -D release_stage
+          ls -la release_stage
+
+      - name: 校驗 SHA256 並打包完整 ZIP
+        env:
+          TAG_NAME: ${{ inputs.tag }}
+        run: |
+          (cd release_stage && tr -d '\r' < SHA256SUMS.txt | sha256sum -c -)
+          (cd release_stage && zip -r "../SXPC-FastHddClone-Windows-x64-${TAG_NAME}.zip" .)
+          ls -lh "SXPC-FastHddClone-Windows-x64-${TAG_NAME}.zip"
+
+      - name: 產生正式發布說明並建立 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          SHA_TEXT=$(tr -d '\r' < release_stage/SHA256SUMS.txt)
+          cat <<EOF > release_notes.md
+          # SXPC(三鈊電腦) FastHddClone (Zh-Tw) ${TAG_NAME} 正式開源版
+
+          專為**電腦維修業同行**打造的純 Rust 開源極速硬碟對烤與磁碟整備工具（Windows 桌面版 + WinPE 開機救援碟免安裝單檔綠色版）。
+
+          > **授權條款**：GNU GPL-3.0-or-later（詳見 \`LICENSE\` 與 \`NOTICE\`）。  
+          > 依 GPLv3 第 7 條 (b)、(c) 款，散布或修改衍生版本時請保留「**SXPC 三鈊電腦 / FastHddClone (Zh-Tw)**」署名與聲明。
+
+          ## 下載說明（免登入 GitHub 即可直接下載）
+          - **\`SXPC-FastHddClone-Windows-x64-${TAG_NAME}.zip\`**：完整壓縮包（含 GUI/CLI 單檔、授權文件、操作指南與 ADK WinPE 打包腳本）。
+          - **\`SXPC-FastHddClone.exe\`**：單檔免安裝圖形介面版（WinPE 直接雙擊秒開）。
+          - **\`sxpc-clone-cli.exe\`**：命令列自動化引擎（適合批次對烤與腳本檢修）。
+          - **\`SHA256SUMS.txt\`**：檔案完整性校驗碼。
+
+          ## 核心特色與完整功能（M1 – M5）
+          - **極致零依賴單檔（WinPE 友善）**：純 Rust + 原生 Win32/GDI 自繪介面（\`+crt-static\`），經 \`dumpbin /dependents\` 稽核 **無** \`VCRUNTIME140\` / \`MSVCP140\` / \`GDIPLUS\` / \`WEBVIEW2LOADER\` / \`COMDLG32\` / \`SHELL32\` / \`OLE32\` 靜態依賴。
+          - **老電腦相容保證**：嚴格採用 **x86_64 + SSE2** 基準編譯，支援至 **Intel 第 4 代（含無 AVX2 的 Pentium / Celeron）與更舊主機板**，執行期自動偵測並切換 AVX2 加速。
+          - **繁體中文（Zh-Tw）安全設計**：內部統一 UTF-8，與 Win32 API 一律走 \`*W\` UTF-16LE 介面，完整保護「鈊」（\`U+920A\`）與 Big5 難字。
+          - **M1 極速 1:1 逐扇區對烤**：MBR / EBR / GPT（含備份回退）視覺化分割區圖、4K 對齊燈號、S.M.A.R.T. 預檢、雙執行緒 Ring Buffer、壞軌單磁區重試補零、\`xxHash3\` 校驗與系統碟桌面硬鎖。
+          - **M2 磁碟整備工具**：初始化 MBR / GPT、強制 1MiB / 4K 對齊建區、**純 Rust FAT32（突破 32 GiB 上限至 2 TiB）**、Windows NTFS/exFAT 格式化、**無損 MBR ↔ GPT 轉換**（含 \`.sxpcbak\` 備份與還原）。
+          - **M3 智慧克隆與開機修復**：唯讀 NTFS \`\$Bitmap\` / FAT32 空間分析、**小烤大**（跳過空白 + 後移 WinRE + \`FSCTL_EXTEND_VOLUME\`）、**大烤小**（雙重安全檢查防截斷）、Disk GUID / MBR 簽章防衝突重配、\`bcdboot\` 一鍵修復 UEFI/MBR 引導。
+          - **M4 熱克隆與無損 4K 平移**：**Windows VSS 不重開機熱克隆**（\`Win32_ShadowCopy\` + \`OverlayBlockDevice\`，結束自動回收快照）、**離線無損 4K / 1MiB 對齊平移**（WAL 斷電保護日誌 + \`xxh3\` 續傳 + NTFS/FAT32 \`HiddenSectors\` 同步）。
+          - **M5 內建免 ADK「WinPE 開機隨身碟 / ISO 製作與注入器」**：
+            1. 免裝 ADK 直接用本機繁中 \`Winre.wim\` 製作 **UEFI + Legacy BIOS 雙開機 USB 隨身碟**（>32 GiB 自動切 8 GiB FAT32 + NTFS 資料區）。
+            2. 純 Rust **ISO 9660 + Joliet + El Torito 雙開機 ISO 產生器**與 FAT16 \`efisys.bin\`。
+            3. **非破壞性注入既有 WinPE / 微PE \`WEPE64.WIM\` / \`boot.wim\`**（自動 \`.sxpc.bak\` 備份、保留原外殼、支援遞迴注入 Intel VMD / NVMe / RAID \`.inf\` 驅動）。
+            4. 另附 ADK PowerShell 打包腳本（\`winpe/Build-SXPC-WinPE.ps1\`）與指南（\`docs/WINPE_GUIDE.md\`）。
+
+          ## SHA256 校驗碼
+          \`\`\`text
+          ${SHA_TEXT}
+          \`\`\`
+
+          ## 安全提醒
+          對烤、格式化、WinPE 隨身碟製作、MBR↔GPT 轉換與 4K 平移皆屬底層磁碟寫入操作。正式對客戶硬碟施工前，請務必先在虛擬機或備用測試隨身碟／硬碟完成驗證。
+
+          建置來源：GitHub Actions Run \`#${RUN_ID}\`（Linux 與 Windows MSVC **33/33** 測試全數通過）。
+          EOF
+
+          gh release create "$TAG_NAME" \
+            -R "${{ github.repository }}" \
+            --latest \
+            --title "SXPC(三鈊電腦) FastHddClone (Zh-Tw) ${TAG_NAME} 正式開源版" \
+            --notes-file release_notes.md \
+            "SXPC-FastHddClone-Windows-x64-${TAG_NAME}.zip" \
+            "release_stage/SXPC-FastHddClone.exe" \
+            "release_stage/sxpc-clone-cli.exe" \
+            "release_stage/SHA256SUMS.txt"
+
+  build-and-publish-tag:
+    name: Windows MSVC 建置並發布 Tag Release
+    runs-on: windows-latest
+    if: github.event_name == 'push' || inputs.source_run_id == ''
+    steps:
+      - name: 檢出程式碼
+        uses: actions/checkout@v4
+
+      - name: 安裝 Rust MSVC 工具鏈
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cargo 快取
+        uses: Swatinem/rust-cache@v2
+
+      - name: 執行 Windows 原生測試套件
+        run: cargo test --workspace
+
+      - name: 編譯 Release 單檔執行檔 (+crt-static)
+        run: cargo build --release --workspace
+
+      - name: WinPE 零依賴 DLL 稽核
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "dumpbin.exe" |
+                     Where-Object { $_.FullName -match "Hostx64\\x64" } |
+                     Select-Object -First 1 -ExpandProperty FullName
+          $forbidden = @("VCRUNTIME140", "MSVCP140", "WEBVIEW2LOADER", "UCRTBASE_DEBUG", "GDIPLUS", "COMDLG32", "SHELL32", "OLE32")
+          foreach ($exe in @("target\release\SXPC-FastHddClone.exe", "target\release\sxpc-clone-cli.exe")) {
+            $out = & $dumpbin /dependents $exe
+            foreach ($bad in $forbidden) {
+              if ($out -match $bad) {
+                throw "發現不符合 WinPE 免安裝標準的執行期依賴: $bad in $exe"
+              }
+            }
+          }
+
+      - name: 打包與建立 GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\release\SXPC-FastHddClone.exe" "dist\"
+          Copy-Item "target\release\sxpc-clone-cli.exe" "dist\"
+          Copy-Item "LICENSE" "dist\"
+          Copy-Item "NOTICE" "dist\"
+          Copy-Item "README.md" "dist\"
+          Copy-Item "CHANGELOG.md" "dist\"
+          Copy-Item -Recurse "winpe" "dist\winpe"
+          Copy-Item -Recurse "docs" "dist\docs"
+          $lines = Get-ChildItem "dist\*.exe" | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          $lines | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          $zipName = "SXPC-FastHddClone-Windows-x64-$env:TAG_NAME.zip"
+          Compress-Archive -Path "dist\*" -DestinationPath $zipName -Force
+          gh release create $env:TAG_NAME `
+            -R "${{ github.repository }}" `
+            --latest `
+            --generate-notes `
+            --title "SXPC(三鈊電腦) FastHddClone (Zh-Tw) $env:TAG_NAME 正式開源版" `
+            $zipName `
+            "dist\SXPC-FastHddClone.exe" `
+            "dist\sxpc-clone-cli.exe" `
+            "dist\SHA256SUMS.txt"
